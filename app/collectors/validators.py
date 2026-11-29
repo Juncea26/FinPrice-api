@@ -22,12 +22,16 @@ from app.core.logging import get_logger
 from app.collectors.color_stripper import strip_color_tokens
 from app.collectors.tech_normalizer import (
     DEFAULT_NEUTRAL_TOKENS,
+    _strip_gpu_vram_tokens,
     evaluate_strict_guardrails,
     expand_retail_abbreviations,
     extract_product_codes,
+    extract_ram_tokens,
+    extract_specs_storage_and_ram,
     has_exact_code_match,
     normalize_memory_and_storage,
     normalize_tech_text,
+    strip_expandable_memory_clauses,
     strip_url_bundle_tail,
     validate_persisted_url_no_contradiction,
 )
@@ -303,12 +307,15 @@ def validate_product_identity(
     description: str = "",
     target_tech_specs: Optional[Dict[str, Any]] = None,
     candidate_html: str = "",
+    specs_text: Optional[str] = None,
+    allow_missing_specs_on_short_title: bool = False,
 ) -> bool:
     """
     Valida estrictamente que la oferta extraída corresponda al mismo producto canónico
-    inspeccionando título, URL, tech_specs, description y códigos oficiales (EAN/GTIN/MPN).
-    Elimina falsos [IDENTITY_MISMATCH] por espacios (12 GB RAM 512GB), omisión de 5G/Chip
-    o abreviaturas retail, manteniendo estricto el rechazo de variantes distintas.
+    inspeccionando título, URL, tech_specs, specs_text, description y códigos oficiales (EAN/GTIN/MPN).
+    Cuando un retailer publica un título corto sin capacidad/RAM en el encabezado, valida la capacidad
+    contra `specs_text` / `tech_specs` si está disponible, manteniendo estricto el rechazo ante cualquier
+    contradicción de marca, modelo, generación, sufijos de gama o capacidad/RAM.
     """
     if not canonical_title:
         return False
@@ -343,10 +350,27 @@ def validate_product_identity(
     clean_url_norm = re.sub(url_promo_pat, "", clean_url_norm, flags=re.IGNORECASE).strip()
     clean_url_norm = re.sub(filler_pat, "", clean_url_norm, flags=re.IGNORECASE).strip()
 
-    specs_text = ""
+    raw_specs_text = strip_expandable_memory_clauses(
+        ", ".join(
+            f"{k}: {v}"
+            for k, v in specs_text.items()
+            if v is not None and not any(ex in str(k).lower() for ex in ("expandible", "microsd", "ampliable"))
+        )
+        if isinstance(specs_text, dict)
+        else (specs_text or "")
+    )
+    normalized_dict_specs = ""
     if tech_specs and isinstance(tech_specs, dict):
-        specs_text = normalize_text(" ".join(f"{k} {v}" for k, v in tech_specs.items()))
-    desc_norm = normalize_text(description)
+        normalized_dict_specs = normalize_text(
+            " ".join(
+                f"{k} {strip_expandable_memory_clauses(str(v))}"
+                for k, v in tech_specs.items()
+                if v is not None and not any(ex in str(k).lower() for ex in ("expandible", "microsd", "ampliable"))
+            )
+        )
+    normalized_param_specs = normalize_text(raw_specs_text) if raw_specs_text else ""
+    normalized_specs_text = f"{normalized_dict_specs} {normalized_param_specs}".strip()
+    desc_norm = normalize_text(strip_expandable_memory_clauses(description))
 
     if not scraped_title_norm and not scraped_url_norm:
         logger.warning(
@@ -375,6 +399,8 @@ def validate_product_identity(
         cand_description=description,
         target_specs=target_tech_specs,
         exact_code_matched=exact_code_matched,
+        cand_specs_text=raw_specs_text or None,
+        allow_missing_storage_without_specs=allow_missing_specs_on_short_title,
     ):
         logger.warning(
             f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
@@ -411,7 +437,7 @@ def validate_product_identity(
     critical_tokens, required_storage, required_ram = extract_critical_model_tokens(canonical_title)
 
     primary_target = clean_title_norm if clean_title_norm else clean_url_norm
-    title_and_specs = f"{primary_target} {specs_text} {desc_norm}".strip()
+    title_and_specs = f"{primary_target} {normalized_specs_text} {desc_norm}".strip()
     hardware_or_chip_tokens = {
         "a14", "a15", "a16", "a17", "a18",
         "m1", "m2", "m3", "m4", "m5",
@@ -434,8 +460,8 @@ def validate_product_identity(
             elif not found_token and token in {"14", "15", "16"}:
                 found_token = any(x in full_screen_corpus for x in [f"{token}.0", f"{token}.6", f"{token}f", "fx607", "fx507"])
         elif token in hardware_or_chip_tokens:
-            # Permitir que chip/CPU/GPU se verifique tanto en título como en ficha técnica (tech_specs/URL)
-            hw_corpus = f"{primary_target} {specs_text} {scraped_url_norm}".strip()
+            # Permitir que chip/CPU/GPU se verifique tanto en título como en ficha técnica (tech_specs/specs_text/URL)
+            hw_corpus = f"{primary_target} {normalized_specs_text} {scraped_url_norm}".strip()
             found_token = _has_whole_word(token, hw_corpus)
             if not found_token and token == "x" and "snapdragon" in hw_corpus:
                 found_token = True
@@ -448,7 +474,7 @@ def validate_product_identity(
             if not found_token and token == "oled55b6psa" and _has_whole_word("b6", primary_target):
                 found_token = True
             if not found_token and not scraped_title_norm:
-                found_token = _has_whole_word(token, f"{primary_target} {specs_text}")
+                found_token = _has_whole_word(token, f"{primary_target} {normalized_specs_text}")
                 if not found_token and token == "plus" and _has_whole_word("pro", canonical_norm) and _has_whole_word("pro", scraped_url_norm):
                     found_token = True
                 if not found_token and token == "galaxy" and ("sm a" in scraped_url_norm or "sm s" in scraped_url_norm or "sm x" in scraped_url_norm):
@@ -461,7 +487,7 @@ def validate_product_identity(
             return False
 
     # Bloquear cruce de arquitecturas de procesador en laptops (AMD Ryzen vs Intel Core)
-    combined_cand_cpu = f"{clean_title_norm} {clean_url_norm} {specs_text}"
+    combined_cand_cpu = f"{clean_title_norm} {clean_url_norm} {normalized_specs_text}"
     if "ryzen" in canonical_norm or "amd" in canonical_norm:
         if any(re.search(rf"\b{x}\b", f"{clean_title_norm} {clean_url_norm}") for x in ["intel", "i3", "i5", "i7", "i9", "3i", "5i"]):
             return False
@@ -503,15 +529,17 @@ def validate_product_identity(
             return False
 
     # --------------------------------------------------------------------------
-    # 3. VALIDACIÓN DE ALMACENAMIENTO (STORAGE MATCH) EN EL CORPUS COMPLETO
+    # 3. VALIDACIÓN DE ALMACENAMIENTO Y RAM EN EL CORPUS COMPLETO (INCL. SPECS_TEXT)
     # --------------------------------------------------------------------------
+    spec_stors, spec_rams = extract_specs_storage_and_ram(tech_specs, raw_specs_text)
+    req_stor_set: set[str] = set()
     if required_storage:
         req_stor_set = {"1024gb", "1tb"} if required_storage in {"1024gb", "1tb"} else {required_storage}
         title_storages = {
             m for m in re.findall(r"\b(\d+(?:gb|tb))\b", scraped_title_norm) if m in STORAGE_TOKENS_SET
         }
-        specs_storages = {
-            m for m in re.findall(r"\b(\d+(?:gb|tb))\b", specs_text) if m in STORAGE_TOKENS_SET
+        specs_storages = spec_stors or {
+            m for m in re.findall(r"\b(\d+(?:gb|tb))\b", normalized_specs_text) if m in STORAGE_TOKENS_SET
         }
         desc_storages = {
             m for m in re.findall(r"\b(\d+(?:gb|tb))\b", desc_norm) if m in STORAGE_TOKENS_SET
@@ -534,14 +562,43 @@ def validate_product_identity(
             )
             return False
 
+        if specs_storages and not (specs_storages & req_stor_set):
+            logger.warning(
+                f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
+                f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
+            )
+            return False
+
         has_storage_match = (
             bool(req_stor_set & title_storages)
             or bool(req_stor_set & specs_storages)
             or bool(req_stor_set & desc_storages)
             or (not title_storages and bool(req_stor_set & url_storages))
-            or (not scraped_title_norm and not specs_text and not desc_norm and not url_storages)
+            or (
+                allow_missing_specs_on_short_title
+                and not title_storages
+                and not url_storages
+                and not specs_storages
+                and not desc_storages
+            )
+            or (not scraped_title_norm and not normalized_specs_text and not desc_norm and not url_storages)
         )
         if not has_storage_match:
+            logger.warning(
+                f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
+                f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
+            )
+            return False
+
+    if required_ram:
+        req_ram_set = {required_ram}
+        title_rams = extract_ram_tokens(_strip_gpu_vram_tokens(scraped_title_norm)) - req_stor_set
+        url_rams = extract_ram_tokens(_strip_gpu_vram_tokens(scraped_url_norm)) - req_stor_set
+        if (
+            (title_rams and not (title_rams & req_ram_set))
+            or (url_rams and not (url_rams & req_ram_set))
+            or (spec_rams and not (spec_rams & req_ram_set))
+        ):
             logger.warning(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                 f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"

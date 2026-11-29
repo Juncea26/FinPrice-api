@@ -81,6 +81,7 @@ class ParseNode(BaseGraphNode):
                         brand=str(offer.get("brand") or ""),
                         image_url=offer.get("image_url"),
                         tech_specs={str(k): str(v) for k, v in specs.items()},
+                        specs_text=str(offer.get("specs_text") or ""),
                         features=list(offer.get("features") or []),
                         distilled_markdown=md,
                         raw_html=doc.content,
@@ -228,6 +229,7 @@ class ParseNode(BaseGraphNode):
             store_id=doc.store_id,
         )
         tech_specs = extracted_meta.get("tech_specs") or {}
+        specs_text = str(extracted_meta.get("specs_text") or "")
         brand = extracted_meta.get("brand") or ""
         features = extracted_meta.get("features") or []
 
@@ -329,6 +331,7 @@ class ParseNode(BaseGraphNode):
             next_data_search_results=next_data_search_results,
             preloaded_state_product=preloaded_state_product,
             tech_specs=tech_specs,
+            specs_text=specs_text,
             features=features,
             search_candidate_links=candidate_links,
             distilled_markdown=distilled_md,

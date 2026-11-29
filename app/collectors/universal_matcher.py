@@ -38,8 +38,10 @@ from app.collectors.tech_normalizer import (
     evaluate_strict_guardrails,
     expand_retail_abbreviations,
     extract_product_codes,
+    extract_specs_storage_and_ram,
     has_exact_code_match,
     normalize_tech_text,
+    strip_expandable_memory_clauses,
 )
 from app.collectors.url_utils import (
     build_store_search_url,
@@ -588,12 +590,14 @@ def match_product_universal(target_product: Any, candidate_page_data: Any) -> bo
         cand_url = str(candidate_page_data.get("offer_url") or candidate_page_data.get("url") or "")
         cand_specs = candidate_page_data.get("tech_specs") or {}
         cand_desc = str(candidate_page_data.get("description") or "")
+        cand_specs_text = strip_expandable_memory_clauses(str(candidate_page_data.get("specs_text") or ""))
     else:
         raw_cand_title = str(getattr(candidate_page_data, "title", "") or "")
         cand_brand = str(getattr(candidate_page_data, "brand", "") or "")
         cand_url = str(getattr(candidate_page_data, "offer_url", "") or getattr(candidate_page_data, "url", "") or "")
         cand_specs = getattr(candidate_page_data, "tech_specs", None) or {}
         cand_desc = str(getattr(candidate_page_data, "description", "") or "")
+        cand_specs_text = strip_expandable_memory_clauses(str(getattr(candidate_page_data, "specs_text", "") or ""))
 
     if not isinstance(cand_specs, dict):
         cand_specs = {}
@@ -607,10 +611,6 @@ def match_product_universal(target_product: Any, candidate_page_data: Any) -> bo
     else:
         cand_title = raw_cand_title
 
-    full_corpus_raw = (
-        f"{cand_title} {cand_url} {json.dumps(cand_specs, ensure_ascii=False)} {cand_desc}"
-    ).lower()
-
     bundle_pat = r"\s*(\+|\bcon\b|\bincluye\b)\s*(funda|case|folio|book\s*cover|cargador|audifonos?(?:\s+inalambricos?)?|mochila|mouse|cover|soundbar|maletin|teclado|lapiz|pen|stylus|combo|pack|tags?|regalo|hph|watch|buds)\b.*$"
     url_promo_pat = r"[\-\s]*(funda|case|folio|cargador|audifonos?(?:[\-\s]+inalambricos?)?|mochila|mouse|cover|soundbar|maletin|teclado|lapiz|pen|combo|pack|tags?|regalo|hph|watch|buds)(?:[\-\s]+\d+)?\s*$"
     filler_pat = r"\b(celular\s+libre|smartphone|disco\s+solido\s+de|unidad\s+de\s+estado\s+solido|liberado|dual\s+sim)\b"
@@ -622,9 +622,17 @@ def match_product_universal(target_product: Any, candidate_page_data: Any) -> bo
     url_cleaned = re.sub(url_promo_pat, "", cand_url, flags=re.IGNORECASE).strip()
     url_norm = _normalize_corpus_text(url_cleaned)
     url_norm = re.sub(url_promo_pat, "", url_norm, flags=re.IGNORECASE).strip()
-    specs_norm = normalize_product_signature("", json.dumps(cand_specs, ensure_ascii=False))
-    desc_norm = _normalize_corpus_text(cand_desc)
-    full_corpus = normalize_product_signature(cand_brand, raw_cand_title, f"{url_cleaned} {json.dumps(cand_specs, ensure_ascii=False)} {cand_desc}")
+    clean_cand_desc = strip_expandable_memory_clauses(cand_desc)
+    specs_norm = normalize_product_signature(
+        "",
+        f"{json.dumps(cand_specs, ensure_ascii=False)} {cand_specs_text}".strip(),
+    )
+    desc_norm = _normalize_corpus_text(clean_cand_desc)
+    full_corpus = normalize_product_signature(
+        cand_brand,
+        raw_cand_title,
+        f"{url_cleaned} {json.dumps(cand_specs, ensure_ascii=False)} {cand_specs_text} {clean_cand_desc}",
+    )
 
     clean_title_norm = title_norm
     clean_url_norm = url_norm
@@ -675,6 +683,7 @@ def match_product_universal(target_product: Any, candidate_page_data: Any) -> bo
         cand_description=cand_desc,
         target_specs=t_specs_ref,
         exact_code_matched=exact_code_matched,
+        cand_specs_text=cand_specs_text or None,
     ):
         return False
 
@@ -752,14 +761,17 @@ def match_product_universal(target_product: Any, candidate_page_data: Any) -> bo
             return False
 
     # --------------------------------------------------------------------------
-    # REGLA 3: Validación de Almacenamiento (storage_gb) en el Corpus Completo
+    # REGLA 3: Validación de Almacenamiento (storage_gb) y RAM en el Corpus Completo
     # --------------------------------------------------------------------------
+    extracted_spec_stors, extracted_spec_rams = extract_specs_storage_and_ram(
+        cand_specs, cand_specs_text
+    )
     req_storage = profile["storage_gb"]
     if req_storage is not None:
         req_stor_tokens = {"1024gb", "1tb"} if req_storage == 1024 else {f"{req_storage}gb"}
         all_valid_stor_tokens = {"64gb", "128gb", "256gb", "512gb", "1024gb", "1tb", "2tb"}
 
-        # 3a. Verificar que en candidate.title, candidate.url o campos de almacenamiento de tech_specs
+        # 3a. Verificar que en candidate.title, candidate.url o campos/texto de specs
         # NO aparezca explícitamente OTRA capacidad de almacenamiento distinta
         title_storages = {
             m for m in re.findall(r"\b(\d+(?:gb|tb))\b", title_norm) if m in all_valid_stor_tokens
@@ -767,24 +779,8 @@ def match_product_universal(target_product: Any, candidate_page_data: Any) -> bo
         url_storages = {
             m for m in re.findall(r"\b(\d+(?:gb|tb))\b", url_norm) if m in all_valid_stor_tokens
         }
-
-        spec_storage_fields_text = _normalize_corpus_text(
-            " ".join(
-                str(v)
-                for k, v in cand_specs.items()
-                if any(
-                    sk in k.lower()
-                    for sk in ("almacenamiento", "memoria interna", "disco", "ssd", "rom", "capacidad")
-                )
-                and "ram" not in k.lower()
-                and "bateria" not in k.lower()
-                and "batería" not in k.lower()
-            )
-        )
         spec_storages = {
-            m
-            for m in re.findall(r"\b(\d+(?:gb|tb))\b", spec_storage_fields_text)
-            if m in all_valid_stor_tokens
+            s for s in extracted_spec_stors if s in all_valid_stor_tokens
         }
 
         if title_storages and not (title_storages & req_stor_tokens):
@@ -795,14 +791,14 @@ def match_product_universal(target_product: Any, candidate_page_data: Any) -> bo
             return False
 
         # 3b. Verificar que la capacidad requerida aparezca en CUALQUIER parte del full_corpus
-        # (title, url, tech_specs o description)
+        # (title, url, tech_specs, specs_text o description)
         corpus_storages = {
             m for m in re.findall(r"\b(\d+(?:gb|tb))\b", full_corpus) if m in all_valid_stor_tokens
-        }
+        } | spec_storages
         if not (corpus_storages & req_stor_tokens):
             return False
 
-    # Validación de RAM si el producto objetivo la exige y el candidato declara otra RAM explícita en título/URL
+    # Validación de RAM si el producto objetivo la exige y el candidato declara otra RAM explícita
     req_ram = profile["ram_gb"]
     if req_ram is not None:
         req_ram_tok = f"{req_ram}gb"
@@ -812,6 +808,8 @@ def match_product_universal(target_product: Any, candidate_page_data: Any) -> bo
         if title_rams and req_ram_tok not in title_rams:
             return False
         if url_rams and req_ram_tok not in url_rams:
+            return False
+        if extracted_spec_rams and req_ram_tok not in extracted_spec_rams:
             return False
 
     # --------------------------------------------------------------------------

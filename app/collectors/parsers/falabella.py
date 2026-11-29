@@ -10,7 +10,12 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 from app.core.logging import get_logger
-from app.collectors.spec_extractor import extract_product_specs
+from app.collectors.spec_extractor import (
+    extract_json_ld_spec_pairs,
+    extract_node_spec_pairs,
+    extract_product_specs,
+    format_specs_text,
+)
 from app.collectors.url_utils import canonicalize_store_url, is_marketplace_url, is_valid_product_image_url
 from app.collectors.validators import check_is_in_stock, is_official_store_seller, validate_product_identity
 
@@ -326,8 +331,13 @@ def parse_falabella(
                         continue
                     local_seen.add(dedup_key)
 
+                    item_specs_text = format_specs_text(extract_node_spec_pairs(item))
                     if not validate_product_identity(
-                        canonical_title, full_item_title, item_url, store_id=eff_store
+                        canonical_title,
+                        full_item_title,
+                        item_url,
+                        store_id=eff_store,
+                        specs_text=item_specs_text or None,
                     ):
                         continue
                     prices = item.get("prices", [])
@@ -342,6 +352,7 @@ def parse_falabella(
                             "original_price": list_p if (list_p and list_p > best_p) else best_p,
                             "image_url": img_u,
                             "offer_url": item_url,
+                            "specs_text": item_specs_text,
                             "in_stock": True,
                         }
                         if best_search_candidate is None or best_p < best_search_candidate["price"]:
@@ -383,6 +394,7 @@ def parse_falabella(
                 )
             )
             variants = prod.get("variants", [])
+            selected_v: Optional[Dict[str, Any]] = None
             variant_best_p: Optional[float] = None
             variant_list_p: Optional[float] = None
             official_img = None
@@ -501,18 +513,31 @@ def parse_falabella(
                 if not check_is_in_stock(eff_store, html, status_code=200, has_valid_price=True):
                     return None
                 full_desc = " ".join(filter(None, [prod_desc, variant_name])).strip()
+                eff_pdp_store = "tottus" if "tottus.com.pe" in offer_url else "falabella"
                 extracted_meta = extract_product_specs(
                     html,
                     title=f"{prod_title} {variant_name}".strip(),
-                    store_id="tottus" if "tottus.com.pe" in offer_url else "falabella",
+                    store_id=eff_pdp_store,
+                    preferred_variant_id=variant_id or None,
+                )
+                node_pairs = extract_node_spec_pairs(prod) + (
+                    extract_node_spec_pairs(selected_v, _depth=1, _in_spec_container=False)
+                    if isinstance(selected_v, dict)
+                    else []
+                )
+                combined_specs_text = format_specs_text(
+                    raw_pairs=node_pairs,
+                    tech_specs=extracted_meta["tech_specs"],
+                    extra_texts=[extracted_meta.get("specs_text") or ""],
                 )
                 if canonical_title and not validate_product_identity(
                     canonical_title,
                     prod_title,
                     offer_url,
-                    store_id="tottus" if "tottus.com.pe" in offer_url else "falabella",
+                    store_id=eff_pdp_store,
                     tech_specs=extracted_meta["tech_specs"],
                     description=full_desc,
+                    specs_text=combined_specs_text or None,
                 ):
                     return None
 
@@ -525,6 +550,7 @@ def parse_falabella(
                     "brand": extracted_meta["brand"] or prod_brand,
                     "tech_specs": extracted_meta["tech_specs"],
                     "features": extracted_meta["features"],
+                    "specs_text": combined_specs_text,
                     "description": full_desc,
                     "variant_sku_id": variant_id,
                     "in_stock": True,
@@ -546,9 +572,23 @@ def parse_falabella(
             continue
         try:
             j = json.loads(s.string)
-            if isinstance(j, dict) and j.get("@type") == "Product":
-                ld_title = str(j.get("name") or h1_title).strip()
-                offers = j.get("offers", [])
+            ld_items = (
+                j["@graph"]
+                if (isinstance(j, dict) and isinstance(j.get("@graph"), list))
+                else (j if isinstance(j, list) else [j])
+            )
+            for ld_node in ld_items:
+                if not isinstance(ld_node, dict) or ld_node.get("@type") != "Product":
+                    continue
+                ld_title = str(ld_node.get("name") or h1_title).strip()
+                ld_brand_obj = ld_node.get("brand")
+                ld_brand = str(
+                    ld_brand_obj.get("name") if isinstance(ld_brand_obj, dict) else (ld_brand_obj or "")
+                ).strip()
+                if ld_brand and ld_title and ld_brand.lower() not in ld_title.lower():
+                    ld_title = f"{ld_brand} {ld_title}".strip()
+                ld_desc = str(ld_node.get("description") or "").strip()
+                offers = ld_node.get("offers", [])
                 offers_list = offers if isinstance(offers, list) else [offers]
                 prices_found = []
                 for off in offers_list:
@@ -557,17 +597,39 @@ def parse_falabella(
                         if p:
                             prices_found.append(p)
                 if prices_found:
+                    extracted_meta = extract_product_specs(html, title=ld_title, store_id=eff_store)
+                    ld_pairs = extract_json_ld_spec_pairs(ld_node)
+                    combined_specs_text = format_specs_text(
+                        raw_pairs=ld_pairs,
+                        tech_specs=extracted_meta["tech_specs"],
+                        extra_texts=[extracted_meta.get("specs_text") or ""],
+                    )
                     if canonical_title and not validate_product_identity(
-                        canonical_title, ld_title, offer_url, store_id="falabella"
+                        canonical_title,
+                        ld_title,
+                        offer_url,
+                        store_id=eff_store,
+                        tech_specs=extracted_meta["tech_specs"],
+                        description=ld_desc,
+                        specs_text=combined_specs_text or None,
                     ):
                         return None
 
+                    ld_img = ld_node.get("image")
+                    if isinstance(ld_img, list) and ld_img:
+                        ld_img = ld_img[0]
                     return {
                         "title": ld_title,
                         "price": min(prices_found),
                         "original_price": max(prices_found),
-                        "image_url": j.get("image") if isinstance(j.get("image"), str) else None,
+                        "image_url": ld_img if isinstance(ld_img, str) else None,
                         "offer_url": offer_url,
+                        "brand": extracted_meta["brand"] or ld_brand,
+                        "tech_specs": extracted_meta["tech_specs"],
+                        "features": extracted_meta["features"],
+                        "specs_text": combined_specs_text,
+                        "description": ld_desc,
+                        "in_stock": True,
                     }
         except Exception:
             pass

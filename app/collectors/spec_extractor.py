@@ -228,6 +228,11 @@ def map_to_canonical_key(raw_label: str) -> Optional[str]:
     excluded_substrings = (
         "frontal",
         "expandible",
+        "ampliable",
+        "microsd",
+        "micro sd",
+        "tarjeta de memoria",
+        "memoria externa",
         "empaque",
         "garantia",
         "peso",
@@ -758,61 +763,355 @@ def _extract_html_spec_tables(soup: BeautifulSoup) -> List[Tuple[str, str]]:
     return pairs
 
 
-def _extract_falabella_json_specs(soup: BeautifulSoup) -> List[Tuple[str, str]]:
-    """Extrae specifications / attributes desde #__NEXT_DATA__ de Falabella y Tottus (incluyendo variants)."""
+_SPEC_WRAPPER_KEYS = (
+    "attributes",
+    "specifications",
+    "topSpecifications",
+    "specificationGroups",
+    "specs",
+    "productSpecs",
+    "additionalProperty",
+    "features",
+    "bulletPoints",
+)
+
+_SPEC_SAFE_ROOT_SCALAR_KEYS = (
+    "brand",
+    "brandName",
+    "model",
+    "mpn",
+    "manufacturerPartNumber",
+    "gtin",
+    "gtin13",
+    "ean",
+    "storage",
+    "ram",
+    "memory",
+    "capacidad",
+    "almacenamiento",
+    "memoria",
+    "memoriaInterna",
+    "memoriaRam",
+    "pantalla",
+    "screenSize",
+    "procesador",
+    "processor",
+)
+
+_SPEC_IGNORED_KEY_SUBSTRINGS = (
+    "expandible",
+    "ampliable",
+    "microsd",
+    "micro sd",
+    "tarjeta de memoria",
+    "memoria externa",
+    "garantia",
+    "peso",
+    "alto",
+    "ancho",
+    "profundidad",
+    "largo",
+    "dimension",
+    "empaque",
+    "color",
+    "precio",
+    "sku",
+    "vendedor",
+    "seller",
+    "imagen",
+    "url",
+    "sizechart",
+    "measurement",
+)
+
+_SPEC_PRIORITY_KEY_SUBSTRINGS = (
+    "memoria interna",
+    "almacenamiento",
+    "capacidad",
+    "disco",
+    "ssd",
+    "rom",
+    "storage",
+    "memoria ram",
+    "ram",
+    "memoria unificada",
+    "memoria del sistema",
+    "procesador",
+    "cpu",
+    "chip",
+    "pantalla",
+    "tamano",
+    "diagonal",
+    "conectividad",
+    "red",
+    "sistema operativo",
+    "marca",
+    "modelo",
+    "mpn",
+    "ean",
+    "gtin",
+)
+
+_SPEC_TEXT_SIGNAL_RE = re.compile(
+    r"\b(?:\d+(?:\.\d+)?\s*(?:gb|tb|mb|pulgadas|pulg|inch|hz|mah|mp)|"
+    r"ram|ssd|rom|almacenamiento|memoria|pantalla|procesador|ryzen|intel|core|"
+    r"snapdragon|exynos|dimensity|apple|5g|4g|lte|wifi|wi-fi)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def extract_node_spec_pairs(
+    node: Any,
+    _depth: int = 0,
+    _in_spec_container: bool = False,
+) -> List[Tuple[str, str]]:
+    """
+    Extrae de forma ligera pares (etiqueta, valor) desde nodos JSON de tienda
+    (attributes, specifications, topSpecifications, specs, productSpecs, specificationGroups)
+    sin mezclar `variants`.
+    """
+    pairs: List[Tuple[str, str]] = []
+    if node is None or _depth > 4:
+        return pairs
+
+    if isinstance(node, list):
+        for item in node:
+            if isinstance(item, str):
+                s = re.sub(r"\s+", " ", item).strip()
+                if not s or len(s) > 140:
+                    continue
+                if ":" in s:
+                    k_part, v_part = s.split(":", 1)
+                    if k_part.strip() and v_part.strip():
+                        pairs.append((k_part.strip(), v_part.strip()))
+                elif _SPEC_TEXT_SIGNAL_RE.search(s):
+                    pairs.append(("Especificación", s))
+            elif isinstance(item, (dict, list)):
+                pairs.extend(extract_node_spec_pairs(item, _depth + 1, _in_spec_container=True))
+        return pairs
+
+    if isinstance(node, dict):
+        # 1. Formato estándar {name/label/key/id/title: ..., value/values/text: ...}
+        if any(k in node for k in ("value", "values", "text")) and any(
+            k in node for k in ("name", "label", "key", "id", "title", "attributeName")
+        ):
+            raw_k = str(
+                node.get("name")
+                or node.get("label")
+                or node.get("title")
+                or node.get("attributeName")
+                or node.get("key")
+                or node.get("id")
+                or ""
+            ).strip()
+            raw_v = node.get("value") if node.get("value") is not None else (
+                node.get("values") if node.get("values") is not None else node.get("text")
+            )
+            if isinstance(raw_v, list):
+                raw_v = ", ".join(str(x).strip() for x in raw_v if x is not None and str(x).strip())
+            elif isinstance(raw_v, dict):
+                raw_v = str(raw_v.get("value") or raw_v.get("label") or raw_v.get("name") or "").strip()
+            if raw_k and raw_v is not None:
+                v_str = re.sub(r"\s+", " ", str(raw_v)).strip()
+                if v_str and len(v_str) <= 140:
+                    pairs.append((raw_k, v_str))
+            return pairs
+
+        # 2. En raíz de producto / item de búsqueda, recorrer contenedores de specs y campos seguros
+        if not _in_spec_container:
+            b_val = node.get("brand") or node.get("brandName")
+            if isinstance(b_val, dict):
+                b_val = b_val.get("name") or b_val.get("label")
+            if b_val and isinstance(b_val, (str, int, float)) and str(b_val).strip():
+                pairs.append(("Marca", str(b_val).strip()))
+
+            for wk in _SPEC_WRAPPER_KEYS:
+                if wk in node and node[wk] is not None:
+                    pairs.extend(
+                        extract_node_spec_pairs(node[wk], _depth + 1, _in_spec_container=True)
+                    )
+
+            for sk in _SPEC_SAFE_ROOT_SCALAR_KEYS:
+                if sk in {"brand", "brandName"}:
+                    continue
+                sv = node.get(sk)
+                if sv is not None and isinstance(sv, (str, int, float)):
+                    s_val = re.sub(r"\s+", " ", str(sv)).strip()
+                    if s_val and len(s_val) <= 120:
+                        pairs.append((sk, s_val))
+            return pairs
+
+        # 3. Dentro de un contenedor de especificaciones, recorrer recursivamente subgrupos y pares
+        for k, v in node.items():
+            k_str = str(k).strip()
+            k_low = k_str.lower()
+            if not k_str or k_low in {"variants", "prices", "medias", "mediaurls", "sizechart", "measurement"}:
+                continue
+            if k in _SPEC_WRAPPER_KEYS or k_low in {"items", "groups", "groupattributes", "properties", "data"}:
+                pairs.extend(extract_node_spec_pairs(v, _depth + 1, _in_spec_container=True))
+            elif isinstance(v, (dict, list)):
+                pairs.extend(extract_node_spec_pairs(v, _depth + 1, _in_spec_container=True))
+            elif v is not None and isinstance(v, (str, int, float)):
+                v_str = re.sub(r"\s+", " ", str(v)).strip()
+                if v_str and len(v_str) <= 140:
+                    pairs.append((k_str, v_str))
+
+    return pairs
+
+
+def extract_json_ld_spec_pairs(json_ld_obj: Any) -> List[Tuple[str, str]]:
+    """Extrae especificaciones técnicas relevantes desde bloques JSON-LD (`additionalProperty`, `brand`, `model`, `mpn`)."""
+    pairs: List[Tuple[str, str]] = []
+    if not isinstance(json_ld_obj, dict):
+        return pairs
+
+    brand_obj = json_ld_obj.get("brand")
+    if isinstance(brand_obj, dict):
+        b_name = str(brand_obj.get("name") or "").strip()
+        if b_name:
+            pairs.append(("Marca", b_name))
+    elif isinstance(brand_obj, str) and brand_obj.strip():
+        pairs.append(("Marca", brand_obj.strip()))
+
+    for k, label in (
+        ("model", "Modelo"),
+        ("mpn", "MPN"),
+        ("gtin13", "EAN"),
+        ("gtin14", "EAN"),
+        ("gtin12", "EAN"),
+        ("gtin8", "EAN"),
+        ("gtin", "EAN"),
+    ):
+        val = json_ld_obj.get(k)
+        if val and isinstance(val, (str, int, float)):
+            s_val = str(val).strip()
+            if s_val:
+                pairs.append((label, s_val))
+
+    add_prop = json_ld_obj.get("additionalProperty") or json_ld_obj.get("additionalProperties")
+    if isinstance(add_prop, dict):
+        add_prop = [add_prop]
+    if isinstance(add_prop, list):
+        pairs.extend(extract_node_spec_pairs(add_prop, _depth=1, _in_spec_container=True))
+
+    return pairs
+
+
+def format_specs_text(
+    raw_pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    tech_specs: Optional[Dict[str, Any]] = None,
+    extra_texts: Optional[Sequence[str]] = None,
+    max_len: int = 600,
+) -> str:
+    """
+    Construye una cadena compacta y normalizable de especificaciones técnicas reales
+    (ej. 'Memoria interna: 256 GB, Memoria RAM: 8 GB, Pantalla: 6.7"') filtrando
+    atributos engañosos (memoria expandible, peso, dimensiones, color, SKU, precio).
+    """
+    invalid_vals = {"", "n/a", "na", "no aplica", "ninguno", "ninguna", "si", "sí", "no", "-", "--"}
+    priority_entries: List[str] = []
+    secondary_entries: List[str] = []
+    seen_entries: set[str] = set()
+
+    def _add_pair(raw_k: str, raw_v: Any) -> None:
+        k_str = re.sub(r"\s+", " ", str(raw_k or "")).strip(" :.-")
+        v_str = re.sub(r"\s+", " ", str(raw_v or "")).strip(" ,.-")
+        if not v_str or v_str.lower() in invalid_vals or len(v_str) > 120:
+            return
+        if "http://" in v_str.lower() or "https://" in v_str.lower():
+            return
+
+        k_clean = _clean_key(k_str)
+        v_clean = _clean_key(v_str)
+        if k_clean and any(bad in k_clean for bad in _SPEC_IGNORED_KEY_SUBSTRINGS):
+            return
+        if any(bad in v_clean for bad in ("expandible", "ampliable", "microsd", "micro sd", "soporta hasta")):
+            return
+
+        entry = f"{k_str}: {v_str}" if k_str and k_clean != "especificacion" else v_str
+        norm_entry = _clean_key(entry)
+        if not norm_entry or norm_entry in seen_entries:
+            return
+        seen_entries.add(norm_entry)
+
+        if any(p in k_clean for p in _SPEC_PRIORITY_KEY_SUBSTRINGS) or (
+            k_clean == "especificacion" and _SPEC_TEXT_SIGNAL_RE.search(v_str)
+        ):
+            priority_entries.append(entry)
+        elif k_str and _SPEC_TEXT_SIGNAL_RE.search(f"{k_str} {v_str}"):
+            secondary_entries.append(entry)
+
+    if raw_pairs:
+        for rk, rv in raw_pairs:
+            _add_pair(rk, rv)
+
+    if tech_specs and isinstance(tech_specs, dict):
+        for tk, tv in tech_specs.items():
+            _add_pair(tk, tv)
+
+    if extra_texts:
+        for ext in extra_texts:
+            if not ext:
+                continue
+            for seg in str(ext).split(","):
+                s = seg.strip()
+                if not s:
+                    continue
+                if ":" in s:
+                    ek, ev = s.split(":", 1)
+                    _add_pair(ek, ev)
+                elif _SPEC_TEXT_SIGNAL_RE.search(s):
+                    _add_pair("Especificación", s)
+
+    combined: List[str] = []
+    cur_len = 0
+    for entry in priority_entries + secondary_entries:
+        sep_len = 2 if combined else 0
+        if cur_len + sep_len + len(entry) > max_len:
+            if not combined:
+                combined.append(entry[:max_len].rstrip(" ,"))
+            break
+        combined.append(entry)
+        cur_len += sep_len + len(entry)
+
+    return ", ".join(combined)
+
+
+def _extract_falabella_json_specs(
+    soup: BeautifulSoup,
+    preferred_variant_id: Optional[str] = None,
+) -> List[Tuple[str, str]]:
+    """Extrae specifications / attributes desde #__NEXT_DATA__ de Falabella y Tottus (incluyendo variante seleccionada)."""
     pairs: List[Tuple[str, str]] = []
     next_script = soup.find("script", id="__NEXT_DATA__")
     if not next_script or not next_script.string:
         return pairs
 
-    def _collect_spec_list(spec_items: Any) -> None:
-        if not isinstance(spec_items, list):
-            return
-        for item in spec_items:
-            if isinstance(item, dict):
-                k = str(item.get("name") or item.get("label") or item.get("id") or "")
-                v = item.get("value") or item.get("values")
-                if isinstance(v, list):
-                    v = ", ".join(str(x) for x in v if x)
-                if k and v:
-                    pairs.append((k, str(v)))
-
     try:
         data = json.loads(next_script.string)
         props = data.get("props", {}).get("pageProps", {})
         prod = props.get("productData", {}) or props.get("product", {})
-        brand_val = prod.get("brand") or prod.get("brandName")
-        if brand_val:
-            pairs.append(("Marca", str(brand_val)))
+        if not isinstance(prod, dict):
+            return pairs
 
-        for attr_list_key in ("attributes", "specifications", "specs"):
-            attr_obj = prod.get(attr_list_key)
-            if isinstance(attr_obj, list):
-                _collect_spec_list(attr_obj)
-            elif isinstance(attr_obj, dict):
-                if isinstance(attr_obj.get("specifications"), list):
-                    _collect_spec_list(attr_obj["specifications"])
-                if isinstance(attr_obj.get("topSpecifications"), list):
-                    _collect_spec_list(attr_obj["topSpecifications"])
-                for k, v in attr_obj.items():
-                    if k in {"specifications", "topSpecifications", "sizeChart", "measurement"}:
-                        continue
-                    if k and v and isinstance(v, (str, int, float)):
-                        pairs.append((str(k), str(v)))
+        pairs.extend(extract_node_spec_pairs(prod))
 
-        # Inspeccionar también las especificaciones dentro de variants[]
+        # Inspeccionar también las especificaciones dentro de variants[] (priorizando la variante seleccionada si se conoce)
         variants = prod.get("variants") or []
         if isinstance(variants, list):
-            for v_item in variants:
-                if not isinstance(v_item, dict):
-                    continue
-                v_attrs = v_item.get("attributes")
-                if isinstance(v_attrs, dict):
-                    _collect_spec_list(v_attrs.get("specifications"))
-                    _collect_spec_list(v_attrs.get("topSpecifications"))
-                elif isinstance(v_attrs, list):
-                    _collect_spec_list(v_attrs)
-                _collect_spec_list(v_item.get("specifications"))
+            pref_id = str(preferred_variant_id or "").strip()
+            selected_variants = (
+                [
+                    v_item
+                    for v_item in variants
+                    if isinstance(v_item, dict) and str(v_item.get("id") or "").strip() == pref_id
+                ]
+                if pref_id
+                else []
+            )
+            target_variants = selected_variants if selected_variants else [v for v in variants if isinstance(v, dict)]
+            for v_item in target_variants:
+                pairs.extend(extract_node_spec_pairs(v_item, _depth=1, _in_spec_container=False))
     except Exception as e:
         logger.debug(f"Error extrayendo specs JSON de Falabella/Tottus: {e}")
     return pairs
@@ -832,16 +1131,8 @@ def _extract_ripley_json_specs(soup: BeautifulSoup, raw_html: str) -> List[Tuple
                 props.get("detailProps", {}).get("data", {}).get("product", {})
                 or props.get("product", {})
             )
-            if prod.get("brand"):
-                pairs.append(("Marca", str(prod["brand"])))
-            attrs = prod.get("attributes") or prod.get("specifications") or []
-            if isinstance(attrs, list):
-                for item in attrs:
-                    if isinstance(item, dict):
-                        k = str(item.get("name") or item.get("label") or "")
-                        v = str(item.get("value") or "")
-                        if k and v:
-                            pairs.append((k, v))
+            if isinstance(prod, dict) and prod:
+                pairs.extend(extract_node_spec_pairs(prod))
         except Exception:
             pass
 
@@ -855,16 +1146,8 @@ def _extract_ripley_json_specs(soup: BeautifulSoup, raw_html: str) -> List[Tuple
         try:
             state = json.loads(preloaded_match.group(1))
             prod = state.get("product", {}).get("product", {}) or state.get("product", {})
-            if prod.get("brand"):
-                pairs.append(("Marca", str(prod["brand"])))
-            attrs = prod.get("attributes") or []
-            if isinstance(attrs, list):
-                for item in attrs:
-                    if isinstance(item, dict):
-                        k = str(item.get("name") or item.get("label") or "")
-                        v = str(item.get("value") or "")
-                        if k and v:
-                            pairs.append((k, v))
+            if isinstance(prod, dict) and prod:
+                pairs.extend(extract_node_spec_pairs(prod))
         except Exception:
             pass
 
@@ -1067,20 +1350,42 @@ def generate_product_features(
 # ==============================================================================
 
 def extract_product_specs(
-    html: str, title: str = "", store_id: str = ""
+    html: str,
+    title: str = "",
+    store_id: str = "",
+    preferred_variant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Punto de entrada principal por tienda: procesa el HTML/JSON-LD junto con el título
-    y devuelve {'brand': str, 'tech_specs': Dict[str, str], 'features': List[str]}.
+    y devuelve {'brand': str, 'tech_specs': Dict[str, str], 'features': List[str], 'specs_text': str}.
     """
     soup = BeautifulSoup(html, "lxml") if html else None
     raw_pairs: List[Tuple[str, str]] = []
 
     if soup is not None:
         if store_id == "falabella" or soup.find("script", id="__NEXT_DATA__"):
-            raw_pairs.extend(_extract_falabella_json_specs(soup))
+            raw_pairs.extend(_extract_falabella_json_specs(soup, preferred_variant_id=preferred_variant_id))
         if store_id == "ripley" or "__PRELOADED_STATE__" in (html or ""):
             raw_pairs.extend(_extract_ripley_json_specs(soup, html))
+
+        # Extraer atributos desde bloques JSON-LD (@type == "Product")
+        for ld_script in soup.find_all("script", type="application/ld+json"):
+            if not ld_script.string:
+                continue
+            try:
+                ld_data = json.loads(ld_script.string)
+                ld_items: List[Any] = []
+                if isinstance(ld_data, dict) and isinstance(ld_data.get("@graph"), list):
+                    ld_items.extend(ld_data["@graph"])
+                elif isinstance(ld_data, list):
+                    ld_items.extend(ld_data)
+                else:
+                    ld_items.append(ld_data)
+                for ld_item in ld_items:
+                    if isinstance(ld_item, dict) and ld_item.get("@type") == "Product":
+                        raw_pairs.extend(extract_json_ld_spec_pairs(ld_item))
+            except Exception:
+                pass
 
         # Extraer tablas HTML de especificaciones (Magento 2: Efe, Curacao, Hiraoka, así como Falabella/Ripley)
         raw_pairs.extend(_extract_html_spec_tables(soup))
@@ -1120,11 +1425,13 @@ def extract_product_specs(
             tech_specs["MPN"] = codes["mpn"][0].upper()
 
     features = generate_product_features(soup=soup, tech_specs=tech_specs, title=title)
+    specs_text = format_specs_text(raw_pairs=raw_pairs, tech_specs=tech_specs)
 
     return {
         "brand": brand,
         "tech_specs": tech_specs,
         "features": features,
+        "specs_text": specs_text,
     }
 
 

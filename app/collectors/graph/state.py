@@ -219,6 +219,7 @@ class ParsedPageNodeData(BaseModel):
     preloaded_state_product: Dict[str, Any] = Field(default_factory=dict)
     vtex_api_items: List[Dict[str, Any]] = Field(default_factory=list)
     tech_specs: Dict[str, str] = Field(default_factory=dict)
+    specs_text: str = ""
     features: List[str] = Field(default_factory=list)
     search_candidate_links: List[str] = Field(default_factory=list)
     distilled_markdown: str = ""
@@ -228,7 +229,7 @@ class ParsedPageNodeData(BaseModel):
         """Construye el Corpus Completo del nodo parseado."""
         title_part = self.h1_title or self.meta_title
         specs_part = json.dumps(self.tech_specs, ensure_ascii=False)
-        return f"{title_part} {self.canonical_url} {specs_part} {self.description}".lower()
+        return f"{title_part} {self.canonical_url} {specs_part} {self.specs_text} {self.description}".lower()
 
 
 class ExtractedOfferSchema(BaseModel):
@@ -250,6 +251,7 @@ class ExtractedOfferSchema(BaseModel):
     variant_sku_id: Optional[str] = None
     in_stock: bool = True
     tech_specs: Dict[str, Any] = Field(default_factory=dict)
+    specs_text: str = ""
     features: List[str] = Field(default_factory=list)
     description: str = ""
     extraction_source: str = "deterministic_graph"
@@ -263,11 +265,11 @@ class ExtractedOfferSchema(BaseModel):
     def build_full_corpus(self) -> str:
         """
         Construye el Corpus Completo del Candidato para validación en MergeAnswersNode:
-        full_corpus = f"{candidate.title} {candidate.offer_url} {json.dumps(candidate.tech_specs)} {candidate.description}".lower()
+        full_corpus = f"{candidate.title} {candidate.offer_url} {json.dumps(candidate.tech_specs)} {candidate.specs_text} {candidate.description}".lower()
         """
         return (
             f"{self.title} {self.offer_url} "
-            f"{json.dumps(self.tech_specs, ensure_ascii=False)} {self.description}"
+            f"{json.dumps(self.tech_specs, ensure_ascii=False)} {self.specs_text} {self.description}"
         ).lower()
 
     def to_offer_dict(self) -> Dict[str, Any]:
@@ -284,6 +286,7 @@ class ExtractedOfferSchema(BaseModel):
             "variant_sku_id": self.variant_sku_id,
             "in_stock": self.in_stock,
             "tech_specs": self.tech_specs or {},
+            "specs_text": self.specs_text or "",
             "features": self.features or [],
             "description": self.description or "",
         }

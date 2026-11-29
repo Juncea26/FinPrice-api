@@ -10,7 +10,11 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup, Tag
 
 from app.core.logging import get_logger
-from app.collectors.spec_extractor import extract_product_specs
+from app.collectors.spec_extractor import (
+    extract_json_ld_spec_pairs,
+    extract_product_specs,
+    format_specs_text,
+)
 from app.collectors.url_utils import canonicalize_store_url, is_valid_product_image_url
 from app.collectors.validators import check_is_in_stock, is_official_store_seller, validate_product_identity
 
@@ -361,6 +365,7 @@ def parse_hiraoka(
     candidate_img: Optional[str] = None
     effective_title: str = h1_title
     ld_desc: str = page_desc
+    ld_spec_pairs: List[tuple] = []
 
     # 1) <meta property="product:price:amount" content="...">
     meta_price = soup.find("meta", property="product:price:amount")
@@ -427,6 +432,7 @@ def parse_hiraoka(
                     candidate_img = official_img
                 if item.get("description"):
                     ld_desc = str(item.get("description")).strip()
+                ld_spec_pairs.extend(extract_json_ld_spec_pairs(item))
         except Exception as e:
             logger.debug(f"Error parseando JSON-LD en Hiraoka: {e}")
 
@@ -470,6 +476,11 @@ def parse_hiraoka(
             if extracted_meta.get("brand") and extracted_meta["brand"].lower() not in effective_title.lower()
             else effective_title
         )
+        combined_specs_text = format_specs_text(
+            raw_pairs=ld_spec_pairs,
+            tech_specs=extracted_meta["tech_specs"],
+            extra_texts=[extracted_meta.get("specs_text") or ""],
+        )
         if canonical_title and not validate_product_identity(
             canonical_title,
             full_title_for_val,
@@ -477,6 +488,7 @@ def parse_hiraoka(
             store_id="hiraoka",
             tech_specs=extracted_meta["tech_specs"],
             description=ld_desc,
+            specs_text=combined_specs_text or None,
         ):
             return None
 
@@ -489,6 +501,7 @@ def parse_hiraoka(
             "brand": extracted_meta["brand"],
             "tech_specs": extracted_meta["tech_specs"],
             "features": extracted_meta["features"],
+            "specs_text": combined_specs_text,
             "description": ld_desc,
             "in_stock": True,
         }

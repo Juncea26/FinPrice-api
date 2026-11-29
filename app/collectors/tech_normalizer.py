@@ -1002,6 +1002,156 @@ def strip_url_bundle_tail(url_norm: str) -> str:
     return " ".join(work).strip()
 
 
+_EXPANDABLE_MEM_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"(?:memoria\s+expandible|almacenamiento\s+expandible|memoria\s+externa|ampliable|micro\s*sd|sdhc|sdxc)"
+    r"[^,;\n]{0,45}?\b\d{1,4}\s*(?:gb|tb)\b"
+    r"|"
+    r"\b(?:soporta|expandible|ampliable)\s*(?:hasta|a)?\s*\d{1,4}\s*(?:gb|tb)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_EXPLICIT_OEM_BRANDS: Set[str] = {
+    "apple",
+    "samsung",
+    "xiaomi",
+    "lenovo",
+    "asus",
+    "hp",
+    "canon",
+    "epson",
+    "lg",
+    "sony",
+    "honor",
+    "motorola",
+    "brother",
+    "hisense",
+    "tcl",
+    "jbl",
+    "acer",
+    "dell",
+    "msi",
+    "huawei",
+}
+
+_LABELED_RAM_RE = re.compile(
+    r"(?:"
+    r"(?:memoria\s+ram|ram|memoria\s+unificada|memoria\s+del\s+sistema)\s*[:=\-]?\s*(\d{1,3})\s*(?:gb|g)\b"
+    r"|"
+    r"\b(\d{1,3})\s*(?:gb|g)\s*(?:de\s+)?(?:memoria\s+)?(?:ram|ddr\d|lpddr\d\w*)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_LABELED_STORAGE_RE = re.compile(
+    r"(?:"
+    r"(?:memoria\s+interna|almacenamiento(?:\s+interno)?|capacidad(?:\s+de\s+almacenamiento|\s+interna)?|"
+    r"disco(?:\s+(?:duro|solido))?|ssd|rom|storage|capacidad\s+total)\s*[:=\-]?\s*(\d{1,4})\s*(gb|tb)\b"
+    r"|"
+    r"\b(\d{1,4})\s*(gb|tb)\s*(?:ssd|rom|nvme|ufs|emmc|almacenamiento|memoria\s+interna)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_LABELED_SCREEN_RE = re.compile(
+    r"(?:tama[nñ]o\s+(?:de\s+(?:la\s+)?)?pantalla|pantalla|diagonal)\s*[:=\-]?\s*(\d{1,2}(?:\.\d)?)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def strip_expandable_memory_clauses(raw_text: Optional[str]) -> str:
+    """Elimina cláusulas de soporte microSD/memoria expandible para no confundirlas con almacenamiento interno."""
+    if not raw_text:
+        return ""
+    return re.sub(r"\s+", " ", _EXPANDABLE_MEM_CLAUSE_RE.sub(" ", str(raw_text))).strip()
+
+
+def _coerce_specs_text(specs_text: Optional[Any]) -> str:
+    """Convierte specs_text (str o dict) a texto plano limpio sin cláusulas de memoria expandible."""
+    if not specs_text:
+        return ""
+    if isinstance(specs_text, dict):
+        raw = ", ".join(
+            f"{k}: {v}"
+            for k, v in specs_text.items()
+            if v is not None and not any(ex in str(k).lower() for ex in ("expandible", "microsd", "ampliable"))
+        )
+    else:
+        raw = str(specs_text)
+    return strip_expandable_memory_clauses(raw)
+
+
+def extract_specs_storage_and_ram(
+    specs_dict: Optional[Dict[str, Any]] = None,
+    specs_text: Optional[Any] = None,
+) -> Tuple[Set[str], Set[str]]:
+    """
+    Extrae conjuntos normalizados (storage_tokens, ram_tokens) desde `tech_specs` (dict)
+    y `specs_text` (texto de especificaciones técnicas), evitando confundir RAM, VRAM de GPU
+    o memoria expandible microSD con la capacidad principal del equipo.
+    """
+    spec_stors: Set[str] = set()
+    spec_rams: Set[str] = set()
+
+    if isinstance(specs_dict, dict):
+        stor_parts: List[str] = []
+        ram_parts: List[str] = []
+        for k, v in specs_dict.items():
+            if v is None:
+                continue
+            k_low = strip_accents_lower(str(k))
+            v_clean = strip_expandable_memory_clauses(_strip_gpu_vram_tokens(str(v)))
+            if any(bad in k_low for bad in ("expandible", "ampliable", "microsd", "externa", "vram", "grafic", "gpu", "bater")):
+                continue
+            if any(rk in k_low for rk in ("ram", "memoria unificada", "memoria del sistema")):
+                ram_parts.append(v_clean)
+            elif any(sk in k_low for sk in ("almacenamiento", "memoria interna", "disco", "ssd", "rom", "capacidad", "storage")):
+                stor_parts.append(v_clean)
+        if stor_parts:
+            spec_stors |= extract_storage_tokens(normalize_tech_text(" ".join(stor_parts)))
+        if ram_parts:
+            spec_rams |= extract_ram_tokens(normalize_tech_text(" ".join(ram_parts)))
+
+    clean_text = _strip_gpu_vram_tokens(_coerce_specs_text(specs_text))
+    if clean_text:
+        norm_text = strip_accents_lower(clean_text)
+
+        # 1. Extraer RAM explícitamente etiquetada y enmascarar esos tramos
+        def _ram_repl(m: re.Match[str]) -> str:
+            num_s = m.group(1) or m.group(2)
+            if num_s:
+                val = int(num_s)
+                if val in VALID_RAM_NUMS_GB:
+                    spec_rams.add(f"{val}gb")
+            return " "
+
+        text_no_labeled_ram = _LABELED_RAM_RE.sub(_ram_repl, norm_text)
+
+        # 2. Extraer almacenamiento explícitamente etiquetado y enmascarar esos tramos
+        def _stor_repl(m: re.Match[str]) -> str:
+            num_s = m.group(1) or m.group(3)
+            unit_s = (m.group(2) or m.group(4) or "").lower()
+            if num_s and unit_s:
+                tok = f"{int(num_s)}{unit_s}"
+                spec_stors.update(extract_storage_tokens(tok))
+            return " "
+
+        text_no_labeled_stor = _LABELED_STORAGE_RE.sub(_stor_repl, norm_text)
+
+        # 3. Respaldo para especificaciones compactas sin etiqueta explícita (ej. "256 GB / 8 GB")
+        fallback_stor = extract_storage_tokens(normalize_tech_text(text_no_labeled_ram))
+        # Evitar tomar '32gb'/'64gb' ambiguos si ya fue detectado como RAM explícita
+        spec_stors |= {s for s in fallback_stor if s not in spec_rams}
+
+        fallback_ram_raw = extract_ram_tokens(
+            _strip_gpu_vram_tokens(normalize_tech_text(text_no_labeled_stor))
+        )
+        spec_rams |= {r for r in fallback_ram_raw if r not in spec_stors}
+
+    return spec_stors, spec_rams
+
+
 def evaluate_strict_guardrails(
     canonical_title: str,
     scraped_title: str,
@@ -1010,13 +1160,16 @@ def evaluate_strict_guardrails(
     cand_description: str = "",
     target_specs: Optional[Dict[str, Any]] = None,
     exact_code_matched: bool = False,
+    cand_specs_text: Optional[Any] = None,
+    allow_missing_storage_without_specs: bool = False,
 ) -> bool:
     """
     Evalúa los guardrails estrictos genéricos de identidad entre el producto canónico
     y un candidato:
     - Accesorios / tintas / reacondicionados -> False
+    - Marca contradictoria explícita -> False
     - Modificadores de modelo (Pro, Plus, Ultra, Air, FE, Lite, Max, Essential, Mini, Fold, Flip) -> bidireccional
-    - Capacidad de almacenamiento (256gb vs 512gb, 1tb == 1024gb) y RAM explícita conflictiva -> False
+    - Capacidad de almacenamiento (256gb vs 512gb, 1tb == 1024gb) y RAM explícita conflictiva (incluyendo `specs_text`) -> False
     - Pulgadas de pantalla exactas en TVs (55" vs 65") y grupos comerciales en tablets/laptops (11" vs 12.7") -> False
     - Arquitectura/tier de CPU y GPU -> False si difieren
     - Conectividad: tablet Wi-Fi rechaza Cellular/5G/LTE; smartphone 5G rechaza 4G/LTE explícito
@@ -1026,6 +1179,7 @@ def evaluate_strict_guardrails(
 
     specs_dict = cand_specs if isinstance(cand_specs, dict) else {}
     t_specs_dict = target_specs if isinstance(target_specs, dict) else {}
+    coerced_specs_text = _coerce_specs_text(cand_specs_text)
 
     canon_clean = _strip_bundles_and_colors(canonical_title)
     canon_norm = normalize_tech_text(canon_clean, expand_abbrevs=True, strip_colors=True)
@@ -1039,8 +1193,13 @@ def evaluate_strict_guardrails(
     cand_url_norm = normalize_tech_text(cand_url_clean, expand_abbrevs=True, strip_colors=False)
     cand_url_norm = strip_url_bundle_tail(cand_url_norm)
 
+    dict_specs_str = " ".join(
+        f"{k} {strip_expandable_memory_clauses(str(v))}"
+        for k, v in specs_dict.items()
+        if v is not None and not any(ex in str(k).lower() for ex in ("expandible", "microsd", "ampliable"))
+    )
     specs_norm = normalize_tech_text(
-        " ".join(f"{k} {v}" for k, v in specs_dict.items()),
+        f"{dict_specs_str} {coerced_specs_text}".strip(),
         expand_abbrevs=True,
         strip_colors=False,
     )
@@ -1050,6 +1209,23 @@ def evaluate_strict_guardrails(
     # 1. Bloqueo de accesorios, tintas y reacondicionados
     if _has_forbidden_accessory_or_ink(canon_norm, cand_title_norm, cand_url_norm):
         return False
+
+    # 1b. Bloqueo de contradicción explícita de marca fabricante en título/specs
+    canon_brands: Set[str] = {
+        _PERSISTED_BRAND_ALIASES[w]
+        for w in canon_norm.split()
+        if w in _PERSISTED_BRAND_ALIASES
+    }
+    t_brand_raw = strip_accents_lower(str(t_specs_dict.get("Marca") or "")).strip()
+    if t_brand_raw in _PERSISTED_BRAND_ALIASES:
+        canon_brands.add(_PERSISTED_BRAND_ALIASES[t_brand_raw])
+
+    if canon_brands and cand_title_norm:
+        cand_title_explicit_oems = {
+            w for w in cand_title_norm.split() if w in _EXPLICIT_OEM_BRANDS
+        }
+        if cand_title_explicit_oems and not (cand_title_explicit_oems <= canon_brands):
+            return False
 
     # 2. Modificadores estrictos de gama/modelo (bidireccional)
     mod_cand_zone = f"{cand_title_norm} {cand_url_norm}".strip()
@@ -1076,18 +1252,12 @@ def evaluate_strict_guardrails(
     # 3. Almacenamiento y RAM
     target_storage_text = f"{canon_norm} {normalize_tech_text(json.dumps(t_specs_dict, ensure_ascii=False))}"
     req_storages = extract_storage_tokens(canon_norm) or extract_storage_tokens(target_storage_text)
+    spec_stors, spec_rams = extract_specs_storage_and_ram(specs_dict, coerced_specs_text)
     if req_storages:
         title_stors = extract_storage_tokens(cand_title_norm)
         url_stors = extract_storage_tokens(cand_url_norm)
-        spec_stors_raw = " ".join(
-            str(v)
-            for k, v in specs_dict.items()
-            if any(sk in str(k).lower() for sk in ("almacenamiento", "memoria interna", "disco", "ssd", "rom", "capacidad"))
-            and "ram" not in str(k).lower()
-            and "bater" not in str(k).lower()
-        )
-        spec_stors = extract_storage_tokens(normalize_tech_text(spec_stors_raw))
-        all_stors = extract_storage_tokens(full_cand_norm)
+        desc_stors = extract_storage_tokens(desc_norm)
+        all_stors = title_stors | url_stors | spec_stors | desc_stors
 
         if title_stors and not (title_stors & req_storages):
             return False
@@ -1095,20 +1265,34 @@ def evaluate_strict_guardrails(
             return False
         if spec_stors and not (spec_stors & req_storages):
             return False
-        # Requerir que la capacidad aparezca en el corpus si el candidato tiene contenido sustantivo
+        # Requerir que la capacidad aparezca en el corpus si el candidato tiene contenido sustantivo,
+        # salvo en modo BD persistida con título corto sin capacidad ni contradicción.
         if not (all_stors & req_storages):
-            if cand_title_norm or specs_norm or desc_norm or url_stors:
+            can_tolerate_short_title = bool(
+                allow_missing_storage_without_specs
+                and not title_stors
+                and not url_stors
+                and not spec_stors
+                and not desc_stors
+            )
+            if not can_tolerate_short_title and (cand_title_norm or specs_norm or desc_norm or url_stors):
                 if not exact_code_matched:
                     return False
 
-    # RAM (solo si el candidato declara otra RAM explícita en título o URL o campo Memoria RAM)
+    # RAM (rechazar si el candidato declara otra RAM explícita en título, URL o ficha técnica `tech_specs`/`specs_text`)
     req_rams = extract_ram_tokens(_strip_gpu_vram_tokens(canon_norm))
     if req_rams:
         title_rams = extract_ram_tokens(_strip_gpu_vram_tokens(cand_title_norm))
         url_rams = extract_ram_tokens(_strip_gpu_vram_tokens(cand_url_norm))
+        # Si un token en título/URL coincide con el almacenamiento esperado (ej. tablet 32GB/64GB), no confundirlo con RAM
+        if req_storages:
+            title_rams -= req_storages
+            url_rams -= req_storages
         if title_rams and not (title_rams & req_rams):
             return False
         if url_rams and not (url_rams & req_rams):
+            return False
+        if spec_rams and not (spec_rams & req_rams):
             return False
 
     # 4. Pulgadas de pantalla
@@ -1140,11 +1324,15 @@ def evaluate_strict_guardrails(
                 if cand_sz_s not in allowed_grp and str(int(round(cand_screen_explicit))) not in allowed_grp:
                     return False
 
+            labeled_screen_vals = _LABELED_SCREEN_RE.findall(coerced_specs_text) if coerced_specs_text else []
             screen_specs_txt = normalize_tech_text(
                 " ".join(
-                    str(v)
-                    for k, v in specs_dict.items()
-                    if any(sk in str(k).lower() for sk in ("pantalla", "tamano", "tamaño", "diagonal", "pulgadas"))
+                    [
+                        str(v)
+                        for k, v in specs_dict.items()
+                        if any(sk in str(k).lower() for sk in ("pantalla", "tamano", "tamaño", "diagonal", "pulgadas"))
+                    ]
+                    + list(labeled_screen_vals)
                 )
             )
             for bad_sz in conflicting:

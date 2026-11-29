@@ -10,7 +10,11 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup, Tag
 
 from app.core.logging import get_logger
-from app.collectors.spec_extractor import extract_product_specs
+from app.collectors.spec_extractor import (
+    extract_json_ld_spec_pairs,
+    extract_product_specs,
+    format_specs_text,
+)
 from app.collectors.url_utils import canonicalize_store_url, is_marketplace_url, is_valid_product_image_url
 from app.collectors.validators import check_is_in_stock, is_official_store_seller, validate_product_identity
 
@@ -363,6 +367,7 @@ def parse_conectaretail(
             if extracted_meta.get("brand") and extracted_meta["brand"].lower() not in h1_title.lower()
             else h1_title
         )
+        eff_specs_text = str(extracted_meta.get("specs_text") or "")
         if canonical_title and not validate_product_identity(
             canonical_title,
             full_title_for_val,
@@ -370,6 +375,7 @@ def parse_conectaretail(
             store_id="conectaretail",
             tech_specs=extracted_meta["tech_specs"],
             description=page_desc,
+            specs_text=eff_specs_text or None,
         ):
             return None
 
@@ -382,6 +388,7 @@ def parse_conectaretail(
             "brand": extracted_meta["brand"],
             "tech_specs": extracted_meta["tech_specs"],
             "features": extracted_meta["features"],
+            "specs_text": eff_specs_text,
             "description": page_desc,
             "in_stock": True,
         }
@@ -445,13 +452,25 @@ def parse_conectaretail(
                         extracted_meta = extract_product_specs(
                             html, title=effective_title, store_id="conectaretail"
                         )
+                    ld_specs_text = format_specs_text(
+                        raw_pairs=extract_json_ld_spec_pairs(item),
+                        tech_specs=extracted_meta["tech_specs"],
+                        extra_texts=[extracted_meta.get("specs_text") or ""],
+                    )
+                    ld_desc = str(item.get("description") or page_desc or "").strip()
                     full_title_for_val = (
                         f"{extracted_meta['brand']} {effective_title}".strip()
                         if extracted_meta.get("brand") and extracted_meta["brand"].lower() not in effective_title.lower()
                         else effective_title
                     )
                     if canonical_title and not validate_product_identity(
-                        canonical_title, full_title_for_val, offer_url, store_id="conectaretail"
+                        canonical_title,
+                        full_title_for_val,
+                        offer_url,
+                        store_id="conectaretail",
+                        tech_specs=extracted_meta["tech_specs"],
+                        description=ld_desc,
+                        specs_text=ld_specs_text or None,
                     ):
                         return None
 
@@ -464,6 +483,8 @@ def parse_conectaretail(
                         "brand": extracted_meta["brand"],
                         "tech_specs": extracted_meta["tech_specs"],
                         "features": extracted_meta["features"],
+                        "specs_text": ld_specs_text,
+                        "description": ld_desc,
                         "in_stock": True,
                     }
         except Exception:
@@ -489,8 +510,15 @@ def parse_conectaretail(
                     if extracted_meta.get("brand") and extracted_meta["brand"].lower() not in h1_title.lower()
                     else h1_title
                 )
+                eff_specs_text = str(extracted_meta.get("specs_text") or "")
                 if canonical_title and not validate_product_identity(
-                    canonical_title, full_title_for_val, offer_url, store_id="conectaretail"
+                    canonical_title,
+                    full_title_for_val,
+                    offer_url,
+                    store_id="conectaretail",
+                    tech_specs=extracted_meta["tech_specs"],
+                    description=page_desc,
+                    specs_text=eff_specs_text or None,
                 ):
                     return None
 
@@ -503,6 +531,8 @@ def parse_conectaretail(
                     "brand": extracted_meta["brand"],
                     "tech_specs": extracted_meta["tech_specs"],
                     "features": extracted_meta["features"],
+                    "specs_text": eff_specs_text,
+                    "description": page_desc,
                     "in_stock": True,
                 }
 

@@ -486,6 +486,7 @@ class CollectorOrchestrator:
                     store_id=store_id,
                     tech_specs=data.get("tech_specs") or tech_specs,
                     description=str(data.get("description") or ""),
+                    specs_text=data.get("specs_text") or None,
                 ):
                     return None
 
@@ -495,6 +496,7 @@ class CollectorOrchestrator:
                     candidate_title=scraped_title,
                     candidate_specs=data.get("tech_specs") or tech_specs,
                     candidate_url=data["offer_url"],
+                    candidate_specs_text=data.get("specs_text") or None,
                 ):
                     return None
 
@@ -535,21 +537,28 @@ class CollectorOrchestrator:
 
         listing_canon_by_key: Dict[Tuple[str, str], Optional[str]] = {}
         listing_title_by_key: Dict[Tuple[str, str], str] = {}
-        if any(str(p.id).startswith("auto_") for p in products):
+        try:
             l_res = await session.execute(
                 select(
                     StoreListing.store,
                     StoreListing.url,
                     StoreListing.title,
+                    StoreListing.brand,
                     StoreListing.canonical_product_id,
                 )
             )
-            for l_store, l_url, l_title, l_canon in l_res.all():
+            for l_store, l_url, l_title, l_brand, l_canon in l_res.all():
                 _, clean_lu = canonicalize_store_url(l_url or "")
                 eff_lu = clean_lu or (l_url or "")
                 l_key = (str(l_store or "").strip().lower(), eff_lu)
-                listing_title_by_key[l_key] = str(l_title or "")
+                title_s = str(l_title or "").strip()
+                brand_s = str(l_brand or "").strip()
+                if title_s and brand_s and brand_s.lower() not in title_s.lower():
+                    title_s = f"{brand_s} {title_s}".strip()
+                listing_title_by_key[l_key] = title_s
                 listing_canon_by_key[l_key] = l_canon
+        except Exception:
+            pass
 
         for prod in products:
             cat_item = catalog_map.get(prod.id)
@@ -591,6 +600,7 @@ class CollectorOrchestrator:
                         scraped_url=off.offer_url,
                         store_id=off.store_id,
                         target_tech_specs=tech_specs,
+                        allow_missing_specs_on_short_title=True,
                     )
                 if is_valid_id:
                     if off.price and float(off.price) > 0:
@@ -1285,6 +1295,7 @@ class CollectorOrchestrator:
                                 store_id=s_id,
                                 tech_specs=pn.tech_specs or tech_specs,
                                 description=pn.description,
+                                specs_text=getattr(pn, "specs_text", None) or None,
                             )
                             for pn in parsed_s
                         )

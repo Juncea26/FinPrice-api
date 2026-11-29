@@ -222,6 +222,7 @@ def matches_fingerprint(
     candidate_title: str,
     candidate_specs: Optional[Dict[str, str]] = None,
     candidate_url: str = "",
+    candidate_specs_text: Optional[str] = None,
 ) -> bool:
     """
     Evalúa determinísticamente si un producto candidato cumple el 100% de la Huella Técnica:
@@ -232,6 +233,11 @@ def matches_fingerprint(
     5. Mismo almacenamiento exacto (storage_gb) y RAM exacta (ram_gb) cuando apliquen.
     6. Misma red móvil (network='5g') cuando el producto canónico es 5G.
     """
+    from app.collectors.tech_normalizer import (
+        extract_specs_storage_and_ram,
+        strip_expandable_memory_clauses,
+    )
+
     bundle_pat = r"\s*(\+|\bcon\b|\bincluye\b)\s*(funda|case|folio|book\s*cover|cargador|audifonos?(?:\s+inalambricos?)?|mochila|mouse|cover|soundbar|maletin|teclado|lapiz|pen|stylus|combo|pack|tags?|regalo|hph|watch|buds)\b.*$"
     url_promo_pat = r"[\-\s]*(funda|case|folio|cargador|audifonos?(?:[\-\s]+inalambricos?)?|mochila|mouse|cover|soundbar|maletin|teclado|lapiz|pen|combo|pack|tags?|regalo|hph|watch|buds)(?:[\-\s]+\d+)?\s*$"
 
@@ -241,11 +247,13 @@ def matches_fingerprint(
     title_norm = _normalize_for_fingerprint(cleaned_cand_title)
     url_norm = _normalize_for_fingerprint(cleaned_cand_url)
     url_norm = re.sub(url_promo_pat, "", url_norm, flags=re.IGNORECASE).strip()
-    specs_text = ""
-    if candidate_specs and isinstance(candidate_specs, dict):
-        specs_text = _normalize_for_fingerprint(
-            " ".join(f"{k} {v}" for k, v in candidate_specs.items())
-        )
+    clean_specs_text = strip_expandable_memory_clauses(candidate_specs_text or "")
+    specs_dict_str = (
+        " ".join(f"{k} {v}" for k, v in candidate_specs.items())
+        if candidate_specs and isinstance(candidate_specs, dict)
+        else ""
+    )
+    specs_text = _normalize_for_fingerprint(f"{specs_dict_str} {clean_specs_text}".strip())
 
     combined_text = f"{title_norm} {specs_text} {url_norm}".strip()
     primary_text = title_norm if title_norm else url_norm
@@ -327,15 +335,20 @@ def matches_fingerprint(
             for m in re.findall(r"\b(\d+(?:gb|tb))\b", url_norm)
             if m in {"64gb", "128gb", "256gb", "512gb", "1024gb", "1tb", "2tb"}
         }
+        parsed_spec_stors, parsed_spec_rams = extract_specs_storage_and_ram(
+            candidate_specs, clean_specs_text
+        )
         found_storages_specs = {
             m
             for m in re.findall(r"\b(\d+(?:gb|tb))\b", specs_text)
             if m in {"64gb", "128gb", "256gb", "512gb", "1024gb", "1tb", "2tb"}
-        }
+        } | parsed_spec_stors
 
         if found_storages_title and not (found_storages_title & req_stor_tokens):
             return False
         if found_storages_url and not (found_storages_url & req_stor_tokens):
+            return False
+        if parsed_spec_stors and not (parsed_spec_stors & req_stor_tokens):
             return False
 
         all_found_storages = found_storages_title | found_storages_url | found_storages_specs
@@ -346,6 +359,7 @@ def matches_fingerprint(
     if fingerprint.ram_gb is not None:
         req_ram_tok = f"{int(fingerprint.ram_gb)}gb"
         ram_tokens_set = {f"{r}gb" for r in STANDARD_RAM_GB if r < 64}
+        _, parsed_spec_rams_only = extract_specs_storage_and_ram(candidate_specs, clean_specs_text)
 
         found_rams_title = {
             m for m in re.findall(r"\b(\d+gb)\b", title_norm) if m in ram_tokens_set
@@ -353,7 +367,7 @@ def matches_fingerprint(
         found_rams_url = {
             m for m in re.findall(r"\b(\d+gb)\b", url_norm) if m in ram_tokens_set
         }
-        found_rams_specs = {
+        found_rams_specs = parsed_spec_rams_only or {
             m for m in re.findall(r"\b(\d+gb)\b", specs_text) if m in ram_tokens_set
         }
 

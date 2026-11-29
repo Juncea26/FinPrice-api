@@ -10,7 +10,11 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 from app.core.logging import get_logger
-from app.collectors.spec_extractor import extract_product_specs
+from app.collectors.spec_extractor import (
+    extract_node_spec_pairs,
+    extract_product_specs,
+    format_specs_text,
+)
 from app.collectors.url_utils import canonicalize_store_url, is_marketplace_url, is_valid_product_image_url
 from app.collectors.validators import check_is_in_stock, is_official_store_seller, validate_product_identity
 
@@ -660,12 +664,14 @@ def _parse_ripley_search_results(
             if not full_title:
                 continue
             item_desc = str(item.get("description") or item.get("shortDescription") or "").strip()
+            item_specs_text = format_specs_text(extract_node_spec_pairs(item))
             if not validate_product_identity(
                 canonical_title,
                 full_title,
                 item_url,
                 store_id="ripley",
                 description=item_desc,
+                specs_text=item_specs_text or None,
             ):
                 continue
 
@@ -689,6 +695,7 @@ def _parse_ripley_search_results(
                 "original_price": list_p if (list_p and list_p > best_p) else best_p,
                 "image_url": img_u if is_valid_product_image_url(img_u) else None,
                 "offer_url": item_url,
+                "specs_text": item_specs_text,
                 "description": item_desc,
                 "in_stock": True,
             }
@@ -878,6 +885,11 @@ def parse_ripley(
                         prod.get("description") or prod.get("longDescription") or prod.get("shortDescription") or ""
                     ).strip()
                     extracted_meta = extract_product_specs(html, title=prod_title, store_id="ripley")
+                    prod_specs_text = format_specs_text(
+                        raw_pairs=extract_node_spec_pairs(prod),
+                        tech_specs=extracted_meta["tech_specs"],
+                        extra_texts=[extracted_meta.get("specs_text") or ""],
+                    )
                     if canonical_title and not validate_product_identity(
                         canonical_title,
                         prod_title,
@@ -885,6 +897,7 @@ def parse_ripley(
                         store_id="ripley",
                         tech_specs=extracted_meta["tech_specs"],
                         description=prod_desc,
+                        specs_text=prod_specs_text or None,
                     ):
                         return None
 
@@ -897,6 +910,7 @@ def parse_ripley(
                         "brand": extracted_meta["brand"] or prod_brand,
                         "tech_specs": extracted_meta["tech_specs"],
                         "features": extracted_meta["features"],
+                        "specs_text": prod_specs_text,
                         "description": prod_desc,
                         "in_stock": is_in_stock,
                     }
@@ -933,6 +947,11 @@ def parse_ripley(
 
                 if best_p is not None and is_in_stock:
                     extracted_meta = extract_product_specs(html, title=prod_title, store_id="ripley")
+                    prod_specs_text = format_specs_text(
+                        raw_pairs=extract_node_spec_pairs(prod),
+                        tech_specs=extracted_meta["tech_specs"],
+                        extra_texts=[extracted_meta.get("specs_text") or ""],
+                    )
                     if canonical_title and not validate_product_identity(
                         canonical_title,
                         prod_title,
@@ -940,6 +959,7 @@ def parse_ripley(
                         store_id="ripley",
                         tech_specs=extracted_meta["tech_specs"],
                         description=prod_desc,
+                        specs_text=prod_specs_text or None,
                     ):
                         return None
                     imgs = prod.get("images") or []
@@ -957,6 +977,7 @@ def parse_ripley(
                         "brand": extracted_meta["brand"] or prod_brand,
                         "tech_specs": extracted_meta["tech_specs"],
                         "features": extracted_meta["features"],
+                        "specs_text": prod_specs_text,
                         "description": prod_desc,
                         "in_stock": is_in_stock,
                     }
@@ -968,8 +989,15 @@ def parse_ripley(
         if ld_in_stock is False or not check_is_in_stock("ripley", html, status_code=200, has_valid_price=True):
             return None
         ld_title = ld_title_fallback or h1_title
+        extracted_meta = extract_product_specs(html, title=ld_title, store_id="ripley")
+        ld_specs_text = str(extracted_meta.get("specs_text") or "")
         if canonical_title and not validate_product_identity(
-            canonical_title, ld_title, offer_url, store_id="ripley"
+            canonical_title,
+            ld_title,
+            offer_url,
+            store_id="ripley",
+            tech_specs=extracted_meta["tech_specs"],
+            specs_text=ld_specs_text or None,
         ):
             return None
         best_ld_p = min(ld_active_prices)
@@ -981,6 +1009,10 @@ def parse_ripley(
             "original_price": orig_ld_p if orig_ld_p > best_ld_p else best_ld_p,
             "image_url": og_img.get("content") if og_img else None,
             "offer_url": offer_url,
+            "brand": extracted_meta["brand"],
+            "tech_specs": extracted_meta["tech_specs"],
+            "features": extracted_meta["features"],
+            "specs_text": ld_specs_text,
             "in_stock": True,
         }
 
@@ -1006,9 +1038,16 @@ def parse_ripley(
         list_elem = main_scope.select_one(".catalog-prices__list-price")
         orig = clean_number(list_elem.get_text()) if list_elem else p
         og_img = soup.find("meta", property="og:image")
+        extracted_meta = extract_product_specs(html, title=h1_title, store_id="ripley")
+        css_specs_text = str(extracted_meta.get("specs_text") or "")
 
         if canonical_title and not validate_product_identity(
-            canonical_title, h1_title, offer_url, store_id="ripley"
+            canonical_title,
+            h1_title,
+            offer_url,
+            store_id="ripley",
+            tech_specs=extracted_meta["tech_specs"],
+            specs_text=css_specs_text or None,
         ):
             return None
 
@@ -1018,6 +1057,10 @@ def parse_ripley(
             "original_price": orig if orig and orig > p else p,
             "image_url": og_img.get("content") if og_img else None,
             "offer_url": offer_url,
+            "brand": extracted_meta["brand"],
+            "tech_specs": extracted_meta["tech_specs"],
+            "features": extracted_meta["features"],
+            "specs_text": css_specs_text,
             "in_stock": True,
         }
 

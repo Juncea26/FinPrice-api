@@ -14,7 +14,9 @@ from bs4 import BeautifulSoup
 
 from app.core.logging import get_logger
 from app.collectors.spec_extractor import (
+    extract_json_ld_spec_pairs,
     extract_product_specs,
+    format_specs_text,
     generate_product_features,
     normalize_brand,
     normalize_raw_pairs_to_specs,
@@ -181,6 +183,7 @@ def parse_vtex_api_item(item_dict: Dict[str, Any], default_url: str = "") -> Opt
     if brand:
         tech_specs["Marca"] = brand
     features = generate_product_features(soup=None, tech_specs=tech_specs, title=title)
+    specs_text = format_specs_text(raw_pairs=raw_pairs, tech_specs=tech_specs)
 
     desc = str(item_dict.get("description") or item_dict.get("metaTagDescription") or "").strip()
     eff_url = clean_url or raw_link
@@ -194,6 +197,7 @@ def parse_vtex_api_item(item_dict: Dict[str, Any], default_url: str = "") -> Opt
         "brand": brand,
         "tech_specs": tech_specs,
         "features": features,
+        "specs_text": specs_text,
         "description": desc,
         "in_stock": True,
     }
@@ -231,6 +235,8 @@ def parse_vtex_search_json(
                 scraped_url=parsed["offer_url"],
                 store_id=store_id,
                 tech_specs=parsed.get("tech_specs"),
+                description=str(parsed.get("description") or ""),
+                specs_text=parsed.get("specs_text") or None,
             ):
                 continue
         candidates.append(parsed)
@@ -324,6 +330,8 @@ def _parse_vtex_apollo_state(soup: BeautifulSoup, clean_url: str) -> Optional[Di
         if brand:
             tech_specs["Marca"] = brand
         features = generate_product_features(soup=soup, tech_specs=tech_specs, title=title)
+        specs_text = format_specs_text(raw_pairs=raw_pairs, tech_specs=tech_specs)
+        prod_desc = str(prod_node.get("description") or prod_node.get("metaTagDescription") or "").strip()
 
         return {
             "title": title,
@@ -334,6 +342,8 @@ def _parse_vtex_apollo_state(soup: BeautifulSoup, clean_url: str) -> Optional[Di
             "brand": brand,
             "tech_specs": tech_specs,
             "features": features,
+            "specs_text": specs_text,
+            "description": prod_desc,
             "in_stock": True,
         }
 
@@ -372,6 +382,8 @@ def parse_vtex_cencosud(
                         scraped_url=parsed["offer_url"],
                         store_id=store_id,
                         tech_specs=parsed.get("tech_specs"),
+                        description=str(parsed.get("description") or ""),
+                        specs_text=parsed.get("specs_text") or None,
                     ):
                         continue
                     if best_vtex_candidate is None or parsed["price"] < best_vtex_candidate["price"]:
@@ -430,15 +442,27 @@ def parse_vtex_cencosud(
                                 high_p = (hp or p) if (high_p is None or (hp or p) > high_p) else high_p
 
                 if in_stock and low_p:
+                    extracted_meta = extract_product_specs(html_or_json, title=ld_title, store_id=store_id)
+                    ld_specs_text = format_specs_text(
+                        raw_pairs=extract_json_ld_spec_pairs(item),
+                        tech_specs=extracted_meta["tech_specs"],
+                        extra_texts=[extracted_meta.get("specs_text") or ""],
+                    )
+                    ld_desc = str(item.get("description") or "").strip()
                     if canonical_title and not validate_product_identity(
-                        canonical_title, ld_title, clean_url, store_id=store_id
+                        canonical_title,
+                        ld_title,
+                        clean_url,
+                        store_id=store_id,
+                        tech_specs=extracted_meta["tech_specs"],
+                        description=ld_desc,
+                        specs_text=ld_specs_text or None,
                     ):
                         return None
 
                     ld_img = item.get("image")
                     if isinstance(ld_img, list) and ld_img:
                         ld_img = ld_img[0]
-                    extracted_meta = extract_product_specs(html_or_json, title=ld_title, store_id=store_id)
                     return {
                         "title": ld_title,
                         "price": low_p,
@@ -448,6 +472,8 @@ def parse_vtex_cencosud(
                         "brand": extracted_meta["brand"],
                         "tech_specs": extracted_meta["tech_specs"],
                         "features": extracted_meta["features"],
+                        "specs_text": ld_specs_text,
+                        "description": ld_desc,
                         "in_stock": True,
                     }
         except Exception:
@@ -457,7 +483,13 @@ def parse_vtex_cencosud(
     apollo_res = _parse_vtex_apollo_state(soup, clean_url)
     if apollo_res:
         if canonical_title and not validate_product_identity(
-            canonical_title, apollo_res["title"], clean_url, store_id=store_id
+            canonical_title,
+            apollo_res["title"],
+            clean_url,
+            store_id=store_id,
+            tech_specs=apollo_res.get("tech_specs"),
+            description=str(apollo_res.get("description") or ""),
+            specs_text=apollo_res.get("specs_text") or None,
         ):
             return None
         return apollo_res

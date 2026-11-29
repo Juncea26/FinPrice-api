@@ -145,6 +145,7 @@ class SchemaExtractorNode(BaseGraphNode):
                         variant_sku_id=off.get("variant_sku_id"),
                         in_stock=bool(off.get("in_stock", True)),
                         tech_specs=off.get("tech_specs") or node_data.tech_specs or {},
+                        specs_text=str(off.get("specs_text") or node_data.specs_text or ""),
                         features=list(off.get("features") or node_data.features or []),
                         description=str(off.get("description") or node_data.description or ""),
                         extraction_source="deterministic_graph",
@@ -195,6 +196,7 @@ class SchemaExtractorNode(BaseGraphNode):
         if isinstance(data.get("tech_specs"), dict):
             merged_specs.update(data["tech_specs"])
 
+        merged_specs_text = str(data.get("specs_text") or node_data.specs_text or "").strip()
         merged_desc = str(data.get("description") or node_data.description or "").strip()
         merged_features = list(data.get("features") or node_data.features or [])
         merged_brand = str(data.get("brand") or node_data.brand or "").strip() or None
@@ -225,6 +227,7 @@ class SchemaExtractorNode(BaseGraphNode):
             variant_sku_id=data.get("variant_sku_id"),
             in_stock=bool(data.get("in_stock", True)),
             tech_specs=final_specs,
+            specs_text=merged_specs_text,
             features=merged_features,
             description=merged_desc,
             extraction_source=str(data.get("extraction_source") or "deterministic_graph"),

@@ -48,6 +48,7 @@ class StrictValidatorNode(BaseGraphNode):
                 store_id=offer.store_id,
                 tech_specs=offer.tech_specs or target.tech_specs,
                 description=offer.description,
+                specs_text=offer.specs_text or None,
             ):
                 continue
 

@@ -3830,6 +3830,301 @@ def test_worker_cli_check_proxy_mode(monkeypatch, capsys):
     assert "SuperSecretPw99" not in out
 
 
+def test_validate_product_identity_short_title_with_specs_text_and_strict_rejections():
+    """
+    Regresión genérica para títulos cortos de tiendas oficiales (ej. Falabella/Ripley/Hiraoka):
+    1. Título corto sin capacidad/RAM + `specs_text` que confirma almacenamiento/RAM -> ACEPTADO.
+    2. Título corto + `specs_text` con capacidad o RAM contradictoria -> RECHAZADO.
+    3. Contradicción explícita en título (ej. S25 Ultra 256GB vs 512GB, marca, modelo, sufijo, 4G vs 5G) -> RECHAZADO.
+    4. Cláusulas de memoria expandible microSD en `specs_text` no falsifican la capacidad interna.
+    """
+    canon_a57 = "Samsung Galaxy A57 5G 256GB 8GB RAM"
+    fala_a57_url = "https://www.falabella.com.pe/falabella-pe/product/80007794/celular-samsung-galaxy-a57-5g/80007798"
+
+    # 1. Título corto + specs_text coincidente -> ACEPTADO
+    assert validate_product_identity(
+        canonical_title=canon_a57,
+        scraped_title="Samsung Celular Galaxy A57 5G",
+        scraped_url=fala_a57_url,
+        store_id="falabella",
+        specs_text="Memoria interna: 256 GB, RAM: 8 GB",
+    ) is True
+
+    # 2. Título corto + specs_text con capacidad distinta (128 GB vs 256GB) -> RECHAZADO
+    assert validate_product_identity(
+        canonical_title=canon_a57,
+        scraped_title="Samsung Celular Galaxy A57 5G",
+        scraped_url=fala_a57_url,
+        store_id="falabella",
+        specs_text="Memoria interna: 128 GB",
+    ) is False
+
+    # 2b. Título corto + specs_text con RAM distinta (6 GB vs 8GB) -> RECHAZADO
+    assert validate_product_identity(
+        canonical_title=canon_a57,
+        scraped_title="Samsung Celular Galaxy A57 5G",
+        scraped_url=fala_a57_url,
+        store_id="falabella",
+        specs_text="Memoria interna: 256 GB, RAM: 6 GB",
+    ) is False
+
+    # 2c. Título corto SIN specs_text en vivo -> sigue exigiendo confirmación de capacidad -> RECHAZADO
+    assert validate_product_identity(
+        canonical_title=canon_a57,
+        scraped_title="Samsung Celular Galaxy A57 5G",
+        scraped_url=fala_a57_url,
+        store_id="falabella",
+    ) is False
+
+    # 3. Capacidad explícita contradictoria en título (256GB vs 512GB) -> RECHAZADO
+    assert validate_product_identity(
+        canonical_title="Samsung Galaxy S25 Ultra 512GB 12GB RAM",
+        scraped_title="SAMSUNG Celular Galaxy S25 Ultra 256GB",
+        scraped_url="https://www.falabella.com.pe/falabella-pe/product/90001/celular-samsung-galaxy-s25-ultra-256gb/90002",
+        store_id="falabella",
+    ) is False
+
+    # 3b. Contradicciones estrictas de marca, modelo, sufijo y red aun cuando specs_text confirma 256GB/8GB
+    assert validate_product_identity(
+        canonical_title=canon_a57,
+        scraped_title="Xiaomi Celular Galaxy A57 5G",
+        scraped_url=fala_a57_url,
+        store_id="falabella",
+        specs_text="Memoria interna: 256 GB, RAM: 8 GB",
+    ) is False
+    assert validate_product_identity(
+        canonical_title=canon_a57,
+        scraped_title="Samsung Celular Galaxy A37 5G",
+        scraped_url="https://www.falabella.com.pe/falabella-pe/product/80007700/celular-samsung-galaxy-a37-5g/80007701",
+        store_id="falabella",
+        specs_text="Memoria interna: 256 GB, RAM: 8 GB",
+    ) is False
+    assert validate_product_identity(
+        canonical_title="Samsung Galaxy S25 Ultra 512GB 12GB RAM",
+        scraped_title="Samsung Celular Galaxy S25",
+        scraped_url="https://www.falabella.com.pe/falabella-pe/product/80009990/celular-samsung-galaxy-s25/80009991",
+        store_id="falabella",
+        specs_text="Memoria interna: 512 GB, RAM: 12 GB",
+    ) is False
+    assert validate_product_identity(
+        canonical_title=canon_a57,
+        scraped_title="Samsung Celular Galaxy A57 4G",
+        scraped_url="https://www.falabella.com.pe/falabella-pe/product/80007780/celular-samsung-galaxy-a57-4g/80007781",
+        store_id="falabella",
+        specs_text="Memoria interna: 256 GB, RAM: 8 GB",
+    ) is False
+
+    # 4. Memoria expandible microSD no contamina validación de almacenamiento interno
+    assert validate_product_identity(
+        canonical_title=canon_a57,
+        scraped_title="Samsung Celular Galaxy A57 5G",
+        scraped_url=fala_a57_url,
+        store_id="falabella",
+        specs_text="Memoria interna: 128 GB, Memoria expandible: 256 GB, RAM: 8 GB",
+    ) is False
+    assert validate_product_identity(
+        canonical_title=canon_a57,
+        scraped_title="Samsung Celular Galaxy A57 5G",
+        scraped_url=fala_a57_url,
+        store_id="falabella",
+        specs_text="Memoria interna: 256 GB, Memoria expandible: 1 TB, RAM: 8 GB",
+    ) is True
+
+
+def test_parse_falabella_short_title_extracts_and_validates_specs_text():
+    """
+    Verifica end-to-end que `parse_falabella` extraiga `specs_text` desde attributes/specifications
+    del PDP (#__NEXT_DATA__) y JSON-LD para aceptar títulos cortos cuya ficha confirma la capacidad
+    y rechazar si la ficha declara una capacidad distinta.
+    """
+    canonical = "Samsung Galaxy A57 5G 256GB 8GB RAM"
+    url = "https://www.falabella.com.pe/falabella-pe/product/80007794/celular-samsung-galaxy-a57-5g/80007798"
+
+    def _make_fala_pdp(internal_mem: str, ram_mem: str) -> str:
+        return f"""
+        <html>
+          <head><title>Celular Galaxy A57 5G Samsung | falabella.com</title></head>
+          <body>
+            <h1 class="jsx-product-name">Celular Galaxy A57 5G</h1>
+            <script id="__NEXT_DATA__" type="application/json">
+            {{
+              "props": {{
+                "pageProps": {{
+                  "productData": {{
+                    "id": "80007794",
+                    "brandName": "Samsung",
+                    "name": "Celular Galaxy A57 5G",
+                    "sellerName": "Falabella",
+                    "attributes": {{
+                      "specifications": [
+                        {{"name": "Memoria interna", "value": "{internal_mem}"}},
+                        {{"name": "Memoria RAM", "value": "{ram_mem}"}},
+                        {{"name": "Memoria expandible", "value": "Hasta 1 TB"}}
+                      ]
+                    }},
+                    "variants": [
+                      {{
+                        "id": "80007798",
+                        "name": "SAMSUNG CELULAR GALAXY A57 5G NEGRO",
+                        "isPurchaseable": true,
+                        "prices": [
+                          {{"type": "cmrPrice", "price": ["1,699.00"], "crossed": false}},
+                          {{"type": "normalPrice", "price": ["2,199.00"], "crossed": true}}
+                        ],
+                        "medias": [{{"url": "https://media.falabella.com/falabellaPE/80007798_1/public"}}]
+                      }}
+                    ]
+                  }}
+                }}
+              }}
+            }}
+            </script>
+          </body>
+        </html>
+        """
+
+    res_ok = parse_falabella(_make_fala_pdp("256 GB", "8 GB"), url, canonical_title=canonical)
+    assert res_ok is not None
+    assert res_ok["price"] == 1699.0
+    assert "256 GB" in (res_ok.get("specs_text") or "")
+    assert "8 GB" in (res_ok.get("specs_text") or "")
+
+    # Ficha con capacidad contradictoria (128 GB) debe ser rechazada
+    res_wrong_cap = parse_falabella(_make_fala_pdp("128 GB", "8 GB"), url, canonical_title=canonical)
+    assert res_wrong_cap is None
+
+    # JSON-LD fallback con título corto y additionalProperty también valida specs_text
+    ld_html_ok = """
+    <html>
+      <body>
+        <h1>Celular Galaxy A57 5G</h1>
+        <script type="application/ld+json">
+        {
+          "@type": "Product",
+          "name": "Celular Galaxy A57 5G",
+          "brand": {"@type": "Brand", "name": "Samsung"},
+          "image": "https://media.falabella.com/falabellaPE/80007798_1/public",
+          "additionalProperty": [
+            {"@type": "PropertyValue", "name": "Memoria interna", "value": "256 GB"},
+            {"@type": "PropertyValue", "name": "Memoria RAM", "value": "8 GB"}
+          ],
+          "offers": {"@type": "Offer", "price": "1749.00", "availability": "https://schema.org/InStock"}
+        }
+        </script>
+      </body>
+    </html>
+    """
+    res_ld = parse_falabella(ld_html_ok, url, canonical_title=canonical)
+    assert res_ld is not None
+    assert res_ld["price"] == 1749.0
+    assert "256 GB" in (res_ld.get("specs_text") or "")
+
+
+@pytest.mark.asyncio
+async def test_database_sanitization_keeps_short_title_and_deletes_conflicting_offer(tmp_path):
+    """
+    Verifica que `sanitize_database_offers` NO elimine una oferta válida ya guardada cuyo
+    listing/título corto omita capacidad/RAM (ej. 'Samsung Celular Galaxy A57 5G'),
+    pero SÍ elimine otra oferta cuyo título/URL o modelo sea contradictorio.
+    """
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from app.models.entities import Base, StoreListing
+
+    db_file = tmp_path / "sanitize_short_title.db"
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    SessionMaker = async_sessionmaker(
+        bind=test_engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    fala_url = "https://www.falabella.com.pe/falabella-pe/product/80007794/celular-samsung-galaxy-a57-5g/80007798"
+    bad_url = "https://www.efe.com.pe/celular-samsung-galaxy-a57-5g-128gb.html"
+
+    async with SessionMaker() as session:
+        prod = ProductEntity(
+            id="prod_samsung_galaxy_a57_test",
+            title="Samsung Galaxy A57 5G 256GB 8GB RAM",
+            category="Smartphones",
+            brand="Samsung",
+            best_price=1699.0,
+            original_price=2199.0,
+            best_store_name="Tiendas Efe",
+            best_store_url=bad_url,
+            discount_percentage=23,
+            available_stores_count=2,
+            image_url="https://media.falabella.com/falabellaPE/80007798_1/public",
+            tech_specs_json=json.dumps({"Almacenamiento": "256 GB", "Memoria RAM": "8 GB"}),
+        )
+        session.add(prod)
+        await session.flush()
+
+        session.add_all([
+            StoreOfferEntity(
+                product_id=prod.id,
+                store_id="falabella",
+                store_name="Falabella",
+                price=1799.0,
+                original_price=2199.0,
+                offer_url=fala_url,
+                is_best_price=False,
+            ),
+            StoreOfferEntity(
+                product_id=prod.id,
+                store_id="efe",
+                store_name="Tiendas Efe",
+                price=1699.0,
+                original_price=2099.0,
+                offer_url=bad_url,
+                is_best_price=True,
+            ),
+            StoreListing(
+                store="falabella",
+                store_sku="80007798",
+                category="celulares",
+                title="Samsung Celular Galaxy A57 5G",
+                brand="Samsung",
+                price=1799.0,
+                original_price=2199.0,
+                url=fala_url,
+                canonical_product_id=prod.id,
+            ),
+            StoreListing(
+                store="efe",
+                store_sku="a57-128",
+                category="celulares",
+                title="Samsung Celular Galaxy A57 5G 128GB",
+                brand="Samsung",
+                price=1699.0,
+                original_price=2099.0,
+                url=bad_url,
+                canonical_product_id=None,
+            ),
+        ])
+        await session.commit()
+
+        stats = await orchestrator.sanitize_database_offers(session=session)
+        assert stats["removed_offers"] == 1
+
+        remaining_offers = (
+            await session.execute(
+                select(StoreOfferEntity).where(StoreOfferEntity.product_id == prod.id)
+            )
+        ).scalars().all()
+        assert len(remaining_offers) == 1
+        assert remaining_offers[0].store_id == "falabella"
+        assert remaining_offers[0].price == 1799.0
+
+        await session.refresh(prod)
+        assert prod.best_store_name == "Falabella"
+        assert prod.best_price == 1799.0
+        assert prod.available_stores_count == 1
+
+    await test_engine.dispose()
+
+
+
 
 
 
