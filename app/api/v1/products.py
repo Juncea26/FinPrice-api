@@ -22,12 +22,10 @@ categories_router = APIRouter(prefix="/categories", tags=["Categorías"])
 
 async def _run_catchup_in_background() -> None:
     try:
-        async with WriterSessionLocal() as bg_session:
-            if await orchestrator.needs_scheduled_catchup(bg_session):
-                await orchestrator.run_scheduled_price_update(
-                    session=bg_session,
-                    on_cache_invalidate=catalog_service.invalidate_cache,
-                )
+        if await orchestrator.needs_scheduled_catchup():
+            await orchestrator.run_scheduled_price_update(
+                on_cache_invalidate=catalog_service.invalidate_cache,
+            )
     except Exception:
         pass
 

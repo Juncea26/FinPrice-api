@@ -22,6 +22,7 @@ from app.core.database import (
     POOL_SIZE,
     get_read_db,
     get_write_db,
+    run_with_short_session,
 )
 from app.core.security import (
     IP_BLACKLIST,
@@ -188,27 +189,34 @@ async def get_security_architecture():
     tags=["Cron & Sincronización"],
     summary="Ejecuta la actualización programada de precios e historial (00:59, 06:59, 12:59, 18:59 America/Lima)",
 )
-async def trigger_daily_cron_update(session: AsyncSession = Depends(get_write_db)):
+async def trigger_daily_cron_update():
     """
     Endpoint invocado en las 4 ventanas diarias (00:59, 06:59, 12:59 y 18:59 America/Lima)
     para ejecutar run_scheduled_price_update() y devolver cuántos productos se actualizaron,
     cuántos bajaron de precio y cuántos días de historial tienen.
     """
     result = await orchestrator.run_scheduled_price_update(
-        session=session,
         on_cache_invalidate=catalog_service.invalidate_cache,
     )
     if result.get("status") == "in_progress":
-        prods_q = await session.execute(select(ProductEntity))
-        all_prods = prods_q.scalars().all()
-        return {
-            "status": "in_progress",
-            "updated_products": len(all_prods),
-            "price_drops_count": sum(
-                1 for p in all_prods if (getattr(p, "price_drop_amount", 0.0) or 0.0) > 0 or p.best_price < p.original_price
-            ),
-            "days_tracked": max((getattr(p, "days_tracked", 1) or 1 for p in all_prods), default=1),
-        }
+        async def _read_in_progress_summary(short_session: AsyncSession) -> Dict[str, Any]:
+            prods_q = await short_session.execute(select(ProductEntity))
+            all_prods = prods_q.scalars().all()
+            return {
+                "status": "in_progress",
+                "updated_products": len(all_prods),
+                "price_drops_count": sum(
+                    1
+                    for p in all_prods
+                    if (getattr(p, "price_drop_amount", 0.0) or 0.0) > 0 or p.best_price < p.original_price
+                ),
+                "days_tracked": max((getattr(p, "days_tracked", 1) or 1 for p in all_prods), default=1),
+            }
+
+        return await run_with_short_session(
+            _read_in_progress_summary,
+            operation_name="cron_daily_update_in_progress_summary",
+        )
     return result
 
 

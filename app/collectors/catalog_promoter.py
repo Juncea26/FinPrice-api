@@ -65,7 +65,11 @@ from app.collectors.validators import (
     validate_cross_store_prices,
     validate_product_identity,
 )
-from app.core.database import ReaderSessionLocal, WriterSessionLocal
+from app.core.database import (
+    ReaderSessionLocal,
+    WriterSessionLocal,
+    run_with_short_session,
+)
 from app.core.logging import get_logger
 from app.models.entities import (
     PriceHistoryEntity,
@@ -912,14 +916,18 @@ async def promote_store_listings(
     - Preserva intactos los productos semilla `prod_*` y sus historiales previos.
     """
     if session is None:
-        session_cm = ReaderSessionLocal() if dry_run else WriterSessionLocal()
-        async with session_cm as owned_session:
-            return await promote_store_listings(
+        factory = ReaderSessionLocal if dry_run else WriterSessionLocal
+        return await run_with_short_session(
+            lambda owned_session: promote_store_listings(
                 session=owned_session,
                 dry_run=dry_run,
                 in_memory_listings=in_memory_listings,
                 today_peru=today_peru,
-            )
+            ),
+            session_factory=factory,
+            max_attempts=2,
+            operation_name="promote_store_listings_dry_run" if dry_run else "promote_store_listings",
+        )
 
     summary = CatalogPromotionSummary(dry_run=dry_run)
     t_peru = today_peru or get_today_peru()

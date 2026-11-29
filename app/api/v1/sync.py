@@ -15,16 +15,10 @@ router = APIRouter(prefix="/collectors", tags=["Administración & Sincronizació
 
 
 async def run_sync_in_background() -> None:
-    """Ejecuta la sincronización en vivo con una sesión asíncrona dedicada."""
-    async with AsyncSessionLocal() as session:
-        try:
-            await orchestrator.sync_all_catalog_products(
-                session=session,
-                on_cache_invalidate=catalog_service.invalidate_cache,
-            )
-        except Exception:
-            await session.rollback()
-            raise
+    """Ejecuta la sincronización en vivo usando sesiones cortas por producto/lote."""
+    await orchestrator.sync_all_catalog_products(
+        on_cache_invalidate=catalog_service.invalidate_cache,
+    )
 
 
 @router.post(

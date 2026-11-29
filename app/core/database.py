@@ -3,12 +3,27 @@ Motor y sesiones de base de datos con SQLAlchemy 2.0.
 Optimizado para Neon PostgreSQL Serverless Pooler con fallback a SQLite local.
 Garantiza pool_pre_ping, pool_recycle, bajo consumo de RAM (< 15 MB) y compatibilidad total.
 """
+import asyncio
 import os
 import re
 import sys
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Optional, TypeVar
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.exc import (
+    DBAPIError,
+    DataError,
+    DisconnectionError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    ProgrammingError,
+)
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -19,12 +34,51 @@ logger = get_logger("core.database")
 
 Base = declarative_base()
 
+T = TypeVar("T")
+
+try:
+    from asyncpg.exceptions import (
+        CannotConnectNowError,
+        ConnectionDoesNotExistError,
+        ConnectionFailureError,
+        InterfaceError as AsyncpgInterfaceError,
+        PostgresConnectionError,
+    )
+
+    _ASYNCPG_DISCONNECT_ERRORS: tuple = (
+        ConnectionDoesNotExistError,
+        ConnectionFailureError,
+        CannotConnectNowError,
+        PostgresConnectionError,
+        AsyncpgInterfaceError,
+    )
+except ImportError:
+    _ASYNCPG_DISCONNECT_ERRORS = ()
+
+_NON_TRANSIENT_DBAPI_ERRORS = (IntegrityError, DataError, ProgrammingError)
+_DISCONNECT_MESSAGE_MARKERS = (
+    "connection was closed",
+    "connection is closed",
+    "connectiondoesnotexisterror",
+    "closed in the middle of operation",
+    "server closed the connection",
+    "terminating connection",
+    "connection reset",
+    "broken pipe",
+    "cannot connect now",
+)
+
 # Configuración estricta de Pool de máximo 10 conexiones (pool_size=5, max_overflow=5)
 POOL_SIZE: int = 5
 MAX_OVERFLOW: int = 5
 MAX_POOL_CONNECTIONS: int = POOL_SIZE + MAX_OVERFLOW
 MAX_TOTAL_POOL_CONNECTIONS: int = MAX_POOL_CONNECTIONS
-POOL_RECYCLE_SECONDS: int = 300
+POOL_RECYCLE_SECONDS: int = 240  # 4 minutos, por debajo del corte idle de ~5 min de Neon
+POOL_TIMEOUT_SECONDS: int = 30
+ASYNCPG_CONNECT_ARGS: Dict[str, Any] = {
+    "timeout": 30,
+    "command_timeout": 60,
+}
 
 
 def normalize_database_url(url: str, is_async: bool = True) -> str:
@@ -78,21 +132,38 @@ SYNC_DATABASE_URL = normalize_database_url(_raw_writer_url, is_async=False)
 is_sqlite = "sqlite" in ASYNC_DATABASE_URL
 is_test = bool("pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST") or settings.ENVIRONMENT == "test")
 
-# Configuración del motor asíncrono con Pool estricto de máximo 10 conexiones (pool_size=5, max_overflow=5)
-async_engine_kwargs = {
-    "echo": False,
-    "future": True,
-    "pool_pre_ping": True,
-}
+def build_async_engine_kwargs(url: str, *, use_null_pool: bool = False) -> Dict[str, Any]:
+    """
+    Construye los parámetros de `create_async_engine` adaptados al motor:
+    - PostgreSQL/asyncpg: pool_pre_ping=True, pool_recycle=240s, pool_timeout=30s y connect_args
+      válidos para asyncpg (timeout=30, command_timeout=60). En tests usa NullPool para evitar
+      fugas entre event loops sin perder `connect_args` ni `pool_pre_ping`.
+    - SQLite/aiosqlite: mantiene `check_same_thread=False` y `pool_pre_ping=True` sin pasar
+      argumentos incompatibles con SQLite.
+    """
+    kwargs: Dict[str, Any] = {
+        "echo": False,
+        "future": True,
+        "pool_pre_ping": True,
+    }
+    is_sqlite_url = "sqlite" in (url or "").lower()
+    if is_sqlite_url:
+        kwargs["connect_args"] = {"check_same_thread": False}
+    else:
+        kwargs["connect_args"] = dict(ASYNCPG_CONNECT_ARGS)
+        if use_null_pool:
+            kwargs["poolclass"] = NullPool
+        else:
+            kwargs["pool_recycle"] = POOL_RECYCLE_SECONDS
+            kwargs["pool_timeout"] = POOL_TIMEOUT_SECONDS
+            kwargs["pool_size"] = POOL_SIZE
+            kwargs["max_overflow"] = MAX_OVERFLOW
+    return kwargs
 
-if is_sqlite:
-    async_engine_kwargs["connect_args"] = {"check_same_thread": False}
-elif is_test:
-    async_engine_kwargs["poolclass"] = NullPool
-else:
-    async_engine_kwargs["pool_recycle"] = POOL_RECYCLE_SECONDS
-    async_engine_kwargs["pool_size"] = POOL_SIZE
-    async_engine_kwargs["max_overflow"] = MAX_OVERFLOW
+
+# Configuración del motor asíncrono con Pool estricto de máximo 10 conexiones (pool_size=5, max_overflow=5)
+async_engine_kwargs = build_async_engine_kwargs(ASYNC_DATABASE_URL, use_null_pool=is_test)
+reader_async_engine_kwargs = build_async_engine_kwargs(ASYNC_READER_DATABASE_URL, use_null_pool=is_test)
 
 # 1. Motor de Escritura (Writer Engine): usado por el motor de Web Scraping y rutas de escritura controlada
 writer_engine = create_async_engine(ASYNC_DATABASE_URL, **async_engine_kwargs)
@@ -107,7 +178,7 @@ WriterSessionLocal = async_sessionmaker(
 AsyncSessionLocal = WriterSessionLocal
 
 # 2. Motor de Solo Lectura (Reader Engine): usado exclusivamente por las rutas GET de consulta de la App
-reader_engine = create_async_engine(ASYNC_READER_DATABASE_URL, **async_engine_kwargs)
+reader_engine = create_async_engine(ASYNC_READER_DATABASE_URL, **reader_async_engine_kwargs)
 
 ReaderSessionLocal = async_sessionmaker(
     bind=reader_engine,
@@ -143,6 +214,7 @@ elif is_test:
     sync_engine_kwargs["poolclass"] = NullPool
 else:
     sync_engine_kwargs["pool_recycle"] = POOL_RECYCLE_SECONDS
+    sync_engine_kwargs["pool_timeout"] = POOL_TIMEOUT_SECONDS
     sync_engine_kwargs["pool_size"] = POOL_SIZE
     sync_engine_kwargs["max_overflow"] = MAX_OVERFLOW
 
@@ -272,3 +344,149 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """Alias retrocompatible de sesión de base de datos."""
     async for s in get_write_db():
         yield s
+
+
+def is_transient_db_disconnect_error(exc: BaseException) -> bool:
+    """
+    Detecta errores transitorios de conexión caída en Neon PostgreSQL / asyncpg / SQLAlchemy
+    (`OperationalError`, `DBAPIError`, `InterfaceError`, `DisconnectionError`, `ConnectionDoesNotExistError`).
+    Excluye errores de lógica/integridad (`IntegrityError`, `DataError`, `ProgrammingError`) salvo que
+    SQLAlchemy haya marcado `connection_invalidated=True`.
+    """
+    stack = [exc]
+    seen = set()
+
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+
+        if _ASYNCPG_DISCONNECT_ERRORS and isinstance(current, _ASYNCPG_DISCONNECT_ERRORS):
+            return True
+
+        if isinstance(current, (OperationalError, InterfaceError, DisconnectionError, ConnectionError)):
+            return True
+
+        if isinstance(current, DBAPIError):
+            if getattr(current, "connection_invalidated", False):
+                return True
+            if not isinstance(current, _NON_TRANSIENT_DBAPI_ERRORS):
+                return True
+
+        cls_name = type(current).__name__.lower()
+        if "connectiondoesnotexist" in cls_name or "connectionfailure" in cls_name:
+            return True
+
+        msg = str(current or "").lower()
+        if any(marker in msg for marker in _DISCONNECT_MESSAGE_MARKERS):
+            if not isinstance(current, _NON_TRANSIENT_DBAPI_ERRORS):
+                return True
+
+        for attr in ("orig", "__cause__", "__context__"):
+            nested = getattr(current, attr, None)
+            if isinstance(nested, BaseException) and id(nested) not in seen:
+                stack.append(nested)
+
+    return False
+
+
+async def _cleanup_failed_session(session: Any, *, discard_connection: bool) -> None:
+    """
+    Ejecuta `rollback()` y, cuando hubo desconexión transitoria, invalida y descarta
+    la conexión subyacente muerta antes de cerrar la sesión.
+    """
+    bound_connections = []
+    if discard_connection:
+        try:
+            sync_sess = getattr(session, "sync_session", None)
+            tx = getattr(sync_sess, "_transaction", None) if sync_sess is not None else None
+            conns = getattr(tx, "_connections", None) if tx is not None else None
+            if isinstance(conns, dict):
+                for entry in list(conns.values()):
+                    raw_conn = entry[0] if isinstance(entry, tuple) and entry else entry
+                    if hasattr(raw_conn, "invalidate"):
+                        bound_connections.append(raw_conn)
+        except Exception:
+            pass
+
+    if hasattr(session, "rollback"):
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+
+    if discard_connection:
+        for raw_conn in bound_connections:
+            try:
+                raw_conn.invalidate()
+            except Exception:
+                pass
+        if hasattr(session, "invalidate"):
+            try:
+                await session.invalidate()
+            except Exception:
+                pass
+
+
+def session_factory_from_session(session: Optional[AsyncSession]) -> Callable[[], Any]:
+    """
+    Si se recibió una `AsyncSession` vinculada a un `AsyncEngine` distinto del `writer_engine`
+    global (por ejemplo SQLite temporal en pruebas), retorna un `async_sessionmaker` de sesiones
+    cortas sobre ese mismo motor; en caso contrario retorna `AsyncSessionLocal`.
+    """
+    if session is None:
+        return AsyncSessionLocal
+    try:
+        async_bind = getattr(session, "bind", None)
+        if isinstance(async_bind, AsyncEngine) and async_bind is not writer_engine:
+            return async_sessionmaker(
+                bind=async_bind,
+                class_=AsyncSession,
+                expire_on_commit=False,
+                autoflush=False,
+            )
+    except Exception:
+        pass
+    return AsyncSessionLocal
+
+
+async def run_with_short_session(
+    operation: Callable[[AsyncSession], Awaitable[T]],
+    *,
+    session_factory: Optional[Callable[[], Any]] = None,
+    max_attempts: int = 2,
+    operation_name: str = "db_operation",
+    retry_delay_seconds: float = 0.2,
+) -> T:
+    """
+    Ejecuta una operación de lectura/escritura en base de datos dentro de una sesión corta
+    (`AsyncSessionLocal()` por defecto) que se cierra inmediatamente al finalizar.
+
+    Ante un error transitorio de conexión caída (`OperationalError`, `DBAPIError`,
+    `InterfaceError` o `ConnectionDoesNotExistError`), ejecuta `rollback`, descarta/invalida
+    la conexión muerta y reintenta automáticamente con una sesión limpia (máximo `max_attempts`,
+    por defecto 2 intentos).
+    """
+    attempts = max(1, int(max_attempts))
+    eff_factory = session_factory or AsyncSessionLocal
+
+    for attempt in range(1, attempts + 1):
+        async with eff_factory() as session:
+            try:
+                return await operation(session)
+            except Exception as exc:
+                is_disconnect = is_transient_db_disconnect_error(exc)
+                await _cleanup_failed_session(session, discard_connection=is_disconnect)
+                if is_disconnect and attempt < attempts:
+                    logger.warning(
+                        f"[DB_RETRY] Desconexión transitoria de BD en '{operation_name}' "
+                        f"(intento {attempt}/{attempts}): {exc}. "
+                        "Conexión muerta descartada; reintentando con sesión limpia..."
+                    )
+                    if retry_delay_seconds > 0:
+                        await asyncio.sleep(retry_delay_seconds)
+                    continue
+                raise
+
+    raise RuntimeError(f"Operación '{operation_name}' agotó los intentos sin resultado.")

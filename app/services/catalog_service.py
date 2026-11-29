@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
 from app.core.config import settings
-from app.core.database import ReaderSessionLocal
+from app.core.database import ReaderSessionLocal, run_with_short_session
 from app.core.logging import get_logger
 from app.core.security import sanitize_input_text
 from app.collectors.catalog_urls import PERU_DEPARTMENTS
@@ -915,10 +915,18 @@ class CatalogService:
             payload = await self.get_products_serialized_json(session=session)
             await self.get_categories_serialized_json(session=session)
             return len(payload)
-        async with ReaderSessionLocal() as read_session:
+
+        async def _prewarm(read_session: AsyncSession) -> int:
             payload = await self.get_products_serialized_json(session=read_session)
             await self.get_categories_serialized_json(session=read_session)
             return len(payload)
+
+        return await run_with_short_session(
+            _prewarm,
+            session_factory=ReaderSessionLocal,
+            max_attempts=2,
+            operation_name="prewarm_default_products_cache",
+        )
 
     async def get_product_by_id(
         self, product_id: str, session: AsyncSession

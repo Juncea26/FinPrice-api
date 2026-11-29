@@ -20,6 +20,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
+from app.core.database import (
+    ReaderSessionLocal,
+    run_with_short_session,
+    session_factory_from_session,
+)
 from app.core.logging import get_logger
 from app.collectors.color_stripper import strip_color_tokens
 from app.collectors.catalog_urls import (
@@ -827,7 +832,7 @@ class CollectorOrchestrator:
 
     async def discover_missing_stores_for_catalog(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession] = None,
         on_cache_invalidate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         """
@@ -912,10 +917,11 @@ class CollectorOrchestrator:
 
     async def sync_all_catalog_products(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession] = None,
         on_cache_invalidate: Optional[Callable[[], None]] = None,
         discover_missing_stores: bool = False,
         only_stores: Optional[Sequence[str]] = None,
+        session_factory: Optional[Callable[[], Any]] = None,
     ) -> Dict[str, Any]:
         """
         Ejecuta la recolección en vivo de precios reales aplicando:
@@ -923,6 +929,14 @@ class CollectorOrchestrator:
         2. Extractor en vivo de precios reales por motor de tienda (Módulo 2).
         3. Política general anti-borrado de tiendas ante fallos de red/WAF mediante UPSERT granular por (product_id, store_id).
         4. Bucle independiente de historial y precio mínimo sobre los 25 productos (Módulo 4).
+
+        Gestión de sesiones Neon-safe:
+        - NUNCA mantiene una `AsyncSession` abierta durante peticiones HTTP de scraping.
+        - Lee primero un snapshot ligero en sesión corta y la cierra de inmediato.
+        - Ejecuta el scraping HTTP sin conexión a BD abierta.
+        - Abre una sesión corta nueva con reintento automático (máx. 2 intentos) únicamente para
+          persistir y hacer `commit` de cada producto y del cierre de historial.
+        - Ante cualquier error imprevisto en un producto individual, lo registra y continúa con el resto.
         """
         if self._is_syncing:
             return {"status": "in_progress", "message": "Sincronización en ejecución."}
@@ -934,6 +948,16 @@ class CollectorOrchestrator:
                 for s in only_stores
                 if isinstance(s, str) and s.strip().lower() in STORES_INFO
             }
+
+        eff_session_factory = session_factory or session_factory_from_session(session)
+
+        # Si un llamador heredado entregó una sesión abierta sin cambios pendientes, liberar su transacción
+        # para no mantener una conexión inactiva mientras ocurren las peticiones HTTP.
+        if session is not None and not session.dirty and not session.new and not session.deleted:
+            try:
+                await session.rollback()
+            except Exception:
+                pass
 
         self._is_syncing = True
         start_time = time.time()
@@ -957,9 +981,46 @@ class CollectorOrchestrator:
                     f"Iniciando recolección REAL en vivo (discover_missing_stores={enable_discovery})..."
                 )
 
-            # Primero sanear cualquier oferta inválida existente en BD y poblar caché de URLs verificadas
-            await self.sanitize_database_offers(session=session)
-            await load_persisted_urls_from_db(session=session)
+            # Fase 1 (sesión corta): sanear ofertas previas, cargar URLs verificadas y leer snapshot ligero
+            # de productos/ofertas, cerrando la sesión de BD inmediatamente antes del scraping HTTP.
+            catalog_items = list(CATALOG_PRODUCTS)
+            catalog_ids = [item["id"] for item in catalog_items if item.get("id")]
+
+            async def _prepare_catalog_snapshot(short_session: AsyncSession) -> Dict[str, Dict[str, Any]]:
+                await self.sanitize_database_offers(session=short_session)
+                await load_persisted_urls_from_db(session=short_session)
+                snapshot_map: Dict[str, Dict[str, Any]] = {}
+                if not catalog_ids:
+                    return snapshot_map
+                existing_res = await short_session.execute(
+                    select(ProductEntity)
+                    .options(selectinload(ProductEntity.store_offers))
+                    .where(ProductEntity.id.in_(catalog_ids))
+                    .execution_options(populate_existing=True)
+                )
+                for prod in existing_res.scalars().all():
+                    snapshot_map[prod.id] = {
+                        "image_url": prod.image_url,
+                        "offers_by_store": {
+                            db_off.store_id: {
+                                "store_id": db_off.store_id,
+                                "store_name": db_off.store_name,
+                                "price": float(db_off.price or 0.0),
+                                "original_price": float(db_off.original_price or db_off.price or 0.0),
+                                "offer_url": db_off.offer_url or "",
+                                "in_stock": bool(getattr(db_off, "in_stock", True)),
+                            }
+                            for db_off in (prod.store_offers or [])
+                        },
+                    }
+                return snapshot_map
+
+            existing_products_snapshot = await run_with_short_session(
+                _prepare_catalog_snapshot,
+                session_factory=eff_session_factory,
+                max_attempts=2,
+                operation_name="sync_prepare_catalog_snapshot",
+            )
 
             seed_urls_by_prod: Dict[str, Dict[str, str]] = {}
             if is_real_live_network:
@@ -976,220 +1037,279 @@ class CollectorOrchestrator:
                     pass
 
             total_offers_updated = 0
+            failed_products_count = 0
 
-            for item in CATALOG_PRODUCTS:
-                prod_id = item["id"]
-                canonical_title = strip_color_tokens(item["title"])
-                tech_specs = item.get("tech_specs", {})
-                store_urls: Dict[str, str] = dict(item.get("store_urls", {}))
-                for s_seed, u_seed in seed_urls_by_prod.get(prod_id, {}).items():
-                    if s_seed not in store_urls:
-                        store_urls[s_seed] = u_seed
+            # Fase 2: Scraping HTTP SIN sesión de BD abierta + persistencia por producto en sesión corta con reintento.
+            for item in catalog_items:
+                prod_id = item.get("id", "unknown")
+                try:
+                    canonical_title = strip_color_tokens(item["title"])
+                    tech_specs = item.get("tech_specs", {})
+                    store_urls: Dict[str, str] = dict(item.get("store_urls", {}))
+                    for s_seed, u_seed in seed_urls_by_prod.get(prod_id, {}).items():
+                        if s_seed not in store_urls:
+                            store_urls[s_seed] = u_seed
 
-                # Cargar producto y ofertas previas de BD para aplicar UPSERT granular y Retención Tolerante a Fallos
-                existing_q = await session.execute(
-                    select(ProductEntity)
-                    .options(
-                        selectinload(ProductEntity.store_offers),
-                        selectinload(ProductEntity.price_history),
+                    prod_snapshot = existing_products_snapshot.get(prod_id)
+                    existing_offers_by_store: Dict[str, Dict[str, Any]] = dict(
+                        (prod_snapshot or {}).get("offers_by_store", {})
                     )
-                    .where(ProductEntity.id == prod_id)
-                    .execution_options(populate_existing=True)
-                )
-                existing_prod = existing_q.scalar_one_or_none()
-                existing_offers_by_store: Dict[str, StoreOfferEntity] = {}
-                if existing_prod and existing_prod.store_offers:
-                    for db_off in existing_prod.store_offers:
-                        existing_offers_by_store[db_off.store_id] = db_off
-                        if db_off.store_id not in store_urls and db_off.offer_url:
-                            store_urls[db_off.store_id] = db_off.offer_url
+                    existing_image_url = (prod_snapshot or {}).get("image_url")
+                    for s_id_snap, snap_off in existing_offers_by_store.items():
+                        if s_id_snap not in store_urls and snap_off.get("offer_url"):
+                            store_urls[s_id_snap] = snap_off["offer_url"]
 
-                target_item = dict(item)
-                if allowed_stores_set is None:
-                    target_item["store_urls"] = store_urls
-                    stores_to_query = (
-                        list(ALL_8_PERU_STORES)
-                        if enable_discovery
-                        else list(store_urls.keys())
+                    target_item = dict(item)
+                    if allowed_stores_set is None:
+                        target_item["store_urls"] = store_urls
+                        stores_to_query = (
+                            list(ALL_8_PERU_STORES)
+                            if enable_discovery
+                            else list(store_urls.keys())
+                        )
+                    else:
+                        target_item["store_urls"] = {
+                            k: v for k, v in store_urls.items() if k in allowed_stores_set
+                        }
+                        stores_to_query = (
+                            [s for s in ALL_8_PERU_STORES if s in allowed_stores_set]
+                            if enable_discovery
+                            else [s for s in store_urls.keys() if s in allowed_stores_set]
+                        )
+                        if not stores_to_query:
+                            stores_to_query = [s for s in ALL_8_PERU_STORES if s in allowed_stores_set]
+
+                    state = await self.graph.execute_state(
+                        target_product=target_item,
+                        stores_to_check=stores_to_query,
+                        enable_cascade_search=enable_discovery,
+                        fetch_fn=fetch_page,
                     )
-                else:
-                    target_item["store_urls"] = {
-                        k: v for k, v in store_urls.items() if k in allowed_stores_set
+
+                    for doc in state.fetched_documents:
+                        if doc.content and doc.store_id in CIRCUIT_BREAKERS:
+                            CIRCUIT_BREAKERS[doc.store_id].record_success()
+
+                    verified_offers = [
+                        off.to_offer_dict()
+                        for off in state.verified_offers
+                        if off.in_stock and float(off.price or 0) > 0
+                    ]
+
+                    fetched_detail_urls = {
+                        d.canonical_url
+                        for d in state.fetched_documents
+                        if not d.is_search_page
                     }
-                    stores_to_query = (
-                        [s for s in ALL_8_PERU_STORES if s in allowed_stores_set]
-                        if enable_discovery
-                        else [s for s in store_urls.keys() if s in allowed_stores_set]
-                    )
-                    if not stores_to_query:
-                        stores_to_query = [s for s in ALL_8_PERU_STORES if s in allowed_stores_set]
 
-                state = await self.graph.execute_state(
-                    target_product=target_item,
-                    stores_to_check=stores_to_query,
-                    enable_cascade_search=enable_discovery,
-                    fetch_fn=fetch_page,
-                )
+                    # Confirmar ficha en vivo solo para tiendas descubiertas directamente desde resultados de búsqueda sin ficha descargada
+                    if enable_discovery and verified_offers:
+                        confirmed_offers: List[Dict[str, Any]] = []
+                        for off in verified_offers:
+                            s_id = off["store_id"]
+                            off_url = off["offer_url"]
+                            if (
+                                s_id not in existing_offers_by_store
+                                and s_id not in item.get("store_urls", {})
+                                and s_id not in {"metro", "wong"}
+                                and off_url not in fetched_detail_urls
+                            ):
+                                live_detail = await self.scrape_store_url(
+                                    store_id=s_id,
+                                    url=off_url,
+                                    canonical_title=canonical_title,
+                                    tech_specs=tech_specs,
+                                    target_product=target_item,
+                                )
+                                if live_detail and live_detail.get("price") and float(live_detail["price"]) > 0:
+                                    off["price"] = round(float(live_detail["price"]), 2)
+                                    off["original_price"] = round(
+                                        float(live_detail.get("original_price") or live_detail["price"]), 2
+                                    )
+                                    off["offer_url"] = live_detail.get("offer_url") or off_url
+                                    if live_detail.get("image_url"):
+                                        off["image_url"] = live_detail["image_url"]
+                                    confirmed_offers.append(off)
+                                elif is_transient_fetch_failure(off_url):
+                                    confirmed_offers.append(off)
+                            else:
+                                confirmed_offers.append(off)
+                        verified_offers = confirmed_offers
 
-                for doc in state.fetched_documents:
-                    if doc.content and doc.store_id in CIRCUIT_BREAKERS:
-                        CIRCUIT_BREAKERS[doc.store_id].record_success()
+                    verified_store_ids = {off["store_id"] for off in verified_offers}
+                    fetched_docs_by_store: Dict[str, List[Any]] = {}
+                    for doc in state.fetched_documents:
+                        if not doc.is_search_page:
+                            fetched_docs_by_store.setdefault(doc.store_id, []).append(doc)
 
-                verified_offers = [
-                    off.to_offer_dict()
-                    for off in state.verified_offers
-                    if off.in_stock and float(off.price or 0) > 0
-                ]
+                    parsed_nodes_by_store: Dict[str, List[Any]] = {}
+                    for p_node in state.parsed_nodes:
+                        if not p_node.is_search_page:
+                            parsed_nodes_by_store.setdefault(p_node.store_id, []).append(p_node)
 
-                fetched_detail_urls = {
-                    d.canonical_url
-                    for d in state.fetched_documents
-                    if not d.is_search_page
-                }
+                    extracted_by_store: Dict[str, List[Any]] = {}
+                    for ext_off in state.extracted_offers:
+                        extracted_by_store.setdefault(ext_off.store_id, []).append(ext_off)
 
-                # Confirmar ficha en vivo solo para tiendas descubiertas directamente desde resultados de búsqueda sin ficha descargada
-                if enable_discovery and verified_offers:
-                    confirmed_offers: List[Dict[str, Any]] = []
+                    # Si alguna tienda con URL directa devolvió 200 OK agotado en ese color, buscar otra variante en stock
+                    if enable_discovery:
+                        fallback_search_stores: List[str] = []
+                        for s_id in stores_to_query:
+                            if s_id in verified_store_ids:
+                                continue
+                            docs_s = fetched_docs_by_store.get(s_id, [])
+                            if docs_s and any(
+                                self._is_explicit_out_of_stock_document(s_id, d.content)
+                                for d in docs_s
+                            ):
+                                fallback_search_stores.append(s_id)
+                            elif s_id in store_urls:
+                                _, clean_su = canonicalize_store_url(store_urls[s_id])
+                                st_val = LAST_FETCH_STATUS.get(store_urls[s_id]) or LAST_FETCH_STATUS.get(clean_su or "")
+                                if st_val == "not_found":
+                                    fallback_search_stores.append(s_id)
+
+                        if fallback_search_stores:
+                            search_target = dict(item)
+                            search_target["id"] = ""
+                            search_target["store_urls"] = {}
+                            fallback_state = await self.graph.execute_state(
+                                target_product=search_target,
+                                stores_to_check=fallback_search_stores,
+                                enable_cascade_search=True,
+                                fetch_fn=fetch_page,
+                            )
+                            for fb_off in fallback_state.verified_offers:
+                                if fb_off.in_stock and float(fb_off.price or 0) > 0:
+                                    fb_dict = fb_off.to_offer_dict()
+                                    if fb_dict["store_id"] not in verified_store_ids:
+                                        verified_offers.append(fb_dict)
+                                        verified_store_ids.add(fb_dict["store_id"])
+
+                    # Contabilizar tiendas exitosas 200 OK
                     for off in verified_offers:
                         s_id = off["store_id"]
-                        off_url = off["offer_url"]
-                        if (
-                            s_id not in existing_offers_by_store
-                            and s_id not in item.get("store_urls", {})
-                            and s_id not in {"metro", "wong"}
-                            and off_url not in fetched_detail_urls
-                        ):
-                            live_detail = await self.scrape_store_url(
-                                store_id=s_id,
-                                url=off_url,
-                                canonical_title=canonical_title,
-                                tech_specs=tech_specs,
-                                target_product=target_item,
-                            )
-                            if live_detail and live_detail.get("price") and float(live_detail["price"]) > 0:
-                                off["price"] = round(float(live_detail["price"]), 2)
-                                off["original_price"] = round(
-                                    float(live_detail.get("original_price") or live_detail["price"]), 2
-                                )
-                                off["offer_url"] = live_detail.get("offer_url") or off_url
-                                if live_detail.get("image_url"):
-                                    off["image_url"] = live_detail["image_url"]
-                                confirmed_offers.append(off)
-                            elif is_transient_fetch_failure(off_url):
-                                confirmed_offers.append(off)
-                        else:
-                            confirmed_offers.append(off)
-                    verified_offers = confirmed_offers
+                        if s_id in store_stats:
+                            store_stats[s_id]["ok_200"] += 1
 
-                verified_store_ids = {off["store_id"] for off in verified_offers}
-                fetched_docs_by_store: Dict[str, List[Any]] = {}
-                for doc in state.fetched_documents:
-                    if not doc.is_search_page:
-                        fetched_docs_by_store.setdefault(doc.store_id, []).append(doc)
+                    # MÓDULO 3.1: POLÍTICA ANTI-BORRADO Y UPSERT GRANULAR POR (product_id, store_id)
+                    out_of_stock_stores: List[str] = []
+                    contaminated_stores_to_delete: List[str] = []
+                    retained_offers: List[Dict[str, Any]] = []
 
-                parsed_nodes_by_store: Dict[str, List[Any]] = {}
-                for p_node in state.parsed_nodes:
-                    if not p_node.is_search_page:
-                        parsed_nodes_by_store.setdefault(p_node.store_id, []).append(p_node)
-
-                extracted_by_store: Dict[str, List[Any]] = {}
-                for ext_off in state.extracted_offers:
-                    extracted_by_store.setdefault(ext_off.store_id, []).append(ext_off)
-
-                # Si alguna tienda con URL directa devolvió 200 OK agotado en ese color, buscar otra variante en stock
-                if enable_discovery:
-                    fallback_search_stores: List[str] = []
-                    for s_id in stores_to_query:
+                    for s_id, prev_off in existing_offers_by_store.items():
                         if s_id in verified_store_ids:
                             continue
+
+                        prev_price = float(prev_off.get("price") or 0.0)
+                        prev_orig = float(prev_off.get("original_price") or prev_price)
+                        prev_store_name = prev_off.get("store_name") or STORES_INFO.get(s_id, {}).get("name", s_id)
+                        prev_url = prev_off.get("offer_url") or ""
+                        prev_in_stock = prev_off.get("in_stock", True) is not False
+
+                        if allowed_stores_set is not None and s_id not in allowed_stores_set:
+                            if prev_price > 0 and prev_in_stock:
+                                retained_offers.append(
+                                    {
+                                        "store_id": s_id,
+                                        "store_name": prev_store_name,
+                                        "title": canonical_title,
+                                        "price": prev_price,
+                                        "original_price": prev_orig,
+                                        "offer_url": prev_url,
+                                        "image_url": existing_image_url,
+                                        "in_stock": True,
+                                        "tech_specs": tech_specs,
+                                        "features": item.get("features") or [],
+                                        "_retained": True,
+                                    }
+                                )
+                            continue
+
                         docs_s = fetched_docs_by_store.get(s_id, [])
-                        if docs_s and any(
+                        ext_s = extracted_by_store.get(s_id, [])
+                        parsed_s = parsed_nodes_by_store.get(s_id, [])
+
+                        # 1. Error temporal explícito (timeout, 403, 429, 500, 502, 503, 504) o sin respuesta HTTP 200 OK
+                        if is_transient_fetch_failure(prev_url) or not docs_s:
+                            if prev_price > 0:
+                                logger.warning(
+                                    f"[RETENCIÓN TOLERANTE A FALLOS] Conservando oferta de '{prev_store_name}' "
+                                    f"(S/ {prev_price:.2f}) para '{prod_id}' ante fallo temporal en {prev_url}."
+                                )
+                                retained_offers.append(
+                                    {
+                                        "store_id": s_id,
+                                        "store_name": prev_store_name,
+                                        "title": canonical_title,
+                                        "price": prev_price,
+                                        "original_price": prev_orig,
+                                        "offer_url": prev_url,
+                                        "image_url": existing_image_url,
+                                        "in_stock": True,
+                                        "tech_specs": tech_specs,
+                                        "features": item.get("features") or [],
+                                        "_retained": True,
+                                    }
+                                )
+                                if s_id in store_stats:
+                                    store_stats[s_id]["retained_error"] += 1
+                            continue
+
+                        # 2. HTTP 200 OK recibido: distinguir entre agotado explícito, producto intruso o WAF/challenge 200
+                        is_explicit_oos = any(e.in_stock is False for e in ext_s) or any(
                             self._is_explicit_out_of_stock_document(s_id, d.content)
                             for d in docs_s
-                        ):
-                            fallback_search_stores.append(s_id)
-                        elif s_id in store_urls:
-                            _, clean_su = canonicalize_store_url(store_urls[s_id])
-                            st_val = LAST_FETCH_STATUS.get(store_urls[s_id]) or LAST_FETCH_STATUS.get(clean_su or "")
-                            if st_val == "not_found":
-                                fallback_search_stores.append(s_id)
-
-                    if fallback_search_stores:
-                        search_target = dict(item)
-                        search_target["id"] = ""
-                        search_target["store_urls"] = {}
-                        fallback_state = await self.graph.execute_state(
-                            target_product=search_target,
-                            stores_to_check=fallback_search_stores,
-                            enable_cascade_search=True,
-                            fetch_fn=fetch_page,
                         )
-                        for fb_off in fallback_state.verified_offers:
-                            if fb_off.in_stock and float(fb_off.price or 0) > 0:
-                                fb_dict = fb_off.to_offer_dict()
-                                if fb_dict["store_id"] not in verified_store_ids:
-                                    verified_offers.append(fb_dict)
-                                    verified_store_ids.add(fb_dict["store_id"])
-
-                # Contabilizar tiendas exitosas 200 OK
-                for off in verified_offers:
-                    s_id = off["store_id"]
-                    if s_id in store_stats:
-                        store_stats[s_id]["ok_200"] += 1
-
-                # MÓDULO 3.1: POLÍTICA ANTI-BORRADO Y UPSERT GRANULAR POR (product_id, store_id)
-                out_of_stock_stores: List[str] = []
-                contaminated_stores_to_delete: List[str] = []
-                retained_offers: List[Dict[str, Any]] = []
-
-                for s_id, prev_off in existing_offers_by_store.items():
-                    if s_id in verified_store_ids:
-                        continue
-
-                    if allowed_stores_set is not None and s_id not in allowed_stores_set:
-                        if (
-                            prev_off.price
-                            and float(prev_off.price) > 0
-                            and getattr(prev_off, "in_stock", True) is not False
-                        ):
-                            retained_offers.append(
-                                {
-                                    "store_id": prev_off.store_id,
-                                    "store_name": prev_off.store_name,
-                                    "title": canonical_title,
-                                    "price": float(prev_off.price),
-                                    "original_price": float(prev_off.original_price or prev_off.price),
-                                    "offer_url": prev_off.offer_url,
-                                    "image_url": existing_prod.image_url if existing_prod else None,
-                                    "in_stock": True,
-                                    "tech_specs": tech_specs,
-                                    "features": item.get("features") or [],
-                                    "_retained": True,
-                                }
+                        if is_explicit_oos:
+                            logger.info(
+                                f"[SIN_STOCK_200] '{prev_store_name}' respondió 200 OK agotado para '{prod_id}' ({prev_url}). "
+                                "Marcando in_stock=False sin eliminar fila."
                             )
-                        continue
+                            out_of_stock_stores.append(s_id)
+                            if s_id in store_stats:
+                                store_stats[s_id]["out_of_stock"] += 1
+                            continue
 
-                    prev_url = prev_off.offer_url
-                    docs_s = fetched_docs_by_store.get(s_id, [])
-                    ext_s = extracted_by_store.get(s_id, [])
-                    parsed_s = parsed_nodes_by_store.get(s_id, [])
-
-                    # 1. Error temporal explícito (timeout, 403, 429, 500, 502, 503, 504) o sin respuesta HTTP 200 OK
-                    if is_transient_fetch_failure(prev_url) or not docs_s:
-                        if prev_off.price and float(prev_off.price) > 0:
+                        # Si se extrajo un producto distinto (falló Candado 1 o Candado 3) o H1 válido no coincide, limpiar intruso
+                        has_wrong_product = bool(ext_s) or any(
+                            bool(pn.h1_title)
+                            and not any(
+                                waf_kw in pn.h1_title.lower()
+                                for waf_kw in ("access denied", "just a moment", "forbidden", "robot", "attention required")
+                            )
+                            and not validate_product_identity(
+                                canonical_title=canonical_title,
+                                scraped_title=pn.h1_title,
+                                scraped_url=prev_url,
+                                store_id=s_id,
+                                tech_specs=pn.tech_specs or tech_specs,
+                                description=pn.description,
+                            )
+                            for pn in parsed_s
+                        )
+                        if has_wrong_product:
                             logger.warning(
-                                f"[RETENCIÓN TOLERANTE A FALLOS] Conservando oferta de '{prev_off.store_name}' "
-                                f"(S/ {prev_off.price:.2f}) para '{prod_id}' ante fallo temporal en {prev_url}."
+                                f"[IDENTITY_CLEANUP] Eliminando oferta no coincidente de '{prev_store_name}' en '{prod_id}' ({prev_url})."
+                            )
+                            contaminated_stores_to_delete.append(s_id)
+                            continue
+
+                        # Respuesta 200 OK ambigua (WAF/challenge/shell sin H1 ni texto de agotado): conservar oferta previa
+                        if prev_price > 0:
+                            logger.warning(
+                                f"[RETENCIÓN 200 AMBIGUO] Conservando oferta de '{prev_store_name}' "
+                                f"(S/ {prev_price:.2f}) para '{prod_id}' ante respuesta sin ficha completa."
                             )
                             retained_offers.append(
                                 {
-                                    "store_id": prev_off.store_id,
-                                    "store_name": prev_off.store_name,
+                                    "store_id": s_id,
+                                    "store_name": prev_store_name,
                                     "title": canonical_title,
-                                    "price": float(prev_off.price),
-                                    "original_price": float(prev_off.original_price or prev_off.price),
+                                    "price": prev_price,
+                                    "original_price": prev_orig,
                                     "offer_url": prev_url,
-                                    "image_url": existing_prod.image_url if existing_prod else None,
+                                    "image_url": existing_image_url,
                                     "in_stock": True,
                                     "tech_specs": tech_specs,
                                     "features": item.get("features") or [],
@@ -1198,224 +1318,236 @@ class CollectorOrchestrator:
                             )
                             if s_id in store_stats:
                                 store_stats[s_id]["retained_error"] += 1
-                        continue
 
-                    # 2. HTTP 200 OK recibido: distinguir entre agotado explícito, producto intruso o WAF/challenge 200
-                    is_explicit_oos = any(e.in_stock is False for e in ext_s) or any(
-                        self._is_explicit_out_of_stock_document(s_id, d.content)
-                        for d in docs_s
+                    # Combinar ofertas 200 OK en stock con ofertas conservadas por fallo temporal
+                    active_offers_combined = verified_offers + retained_offers
+
+                    # Aplicar filtro anti-outliers inter-tienda y ordenar de menor a mayor precio
+                    active_offers = validate_cross_store_prices(
+                        filter_offers_by_price_sanity(active_offers_combined)
                     )
-                    if is_explicit_oos:
-                        logger.info(
-                            f"[SIN_STOCK_200] '{prev_off.store_name}' respondió 200 OK agotado para '{prod_id}' ({prev_url}). "
-                            "Marcando in_stock=False sin eliminar fila."
+
+                    computed_payload: Optional[Dict[str, Any]] = None
+                    if active_offers:
+                        active_offers.sort(key=lambda x: float(x["price"]))
+                        best_offer = active_offers[0]
+                        best_price = round(float(best_offer["price"]), 2)
+                        best_store = best_offer["store_name"]
+                        orig_price = round(float(best_offer.get("original_price") or best_price), 2)
+                        if orig_price < best_price:
+                            orig_price = best_price
+
+                        discount = (
+                            round(((orig_price - best_price) / orig_price) * 100)
+                            if orig_price > best_price
+                            else 0
                         )
-                        out_of_stock_stores.append(s_id)
-                        if s_id in store_stats:
-                            store_stats[s_id]["out_of_stock"] += 1
-                        continue
+                        available_count = len(active_offers)
+                        real_image = select_best_canonical_image(active_offers)
 
-                    # Si se extrajo un producto distinto (falló Candado 1 o Candado 3) o H1 válido no coincide, limpiar intruso
-                    has_wrong_product = bool(ext_s) or any(
-                        bool(pn.h1_title)
-                        and not any(
-                            waf_kw in pn.h1_title.lower()
-                            for waf_kw in ("access denied", "just a moment", "forbidden", "robot", "attention required")
+                        merged_specs = merge_product_specs(
+                            specs_list=[o.get("tech_specs", {}) for o in active_offers],
+                            base_specs=tech_specs,
+                            title=canonical_title,
                         )
-                        and not validate_product_identity(
-                            canonical_title=canonical_title,
-                            scraped_title=pn.h1_title,
-                            scraped_url=prev_url,
-                            store_id=s_id,
-                            tech_specs=pn.tech_specs or tech_specs,
-                            description=pn.description,
+                        merged_brand = (
+                            merged_specs.get("Marca")
+                            or normalize_brand(item.get("brand"), canonical_title)
                         )
-                        for pn in parsed_s
-                    )
-                    if has_wrong_product:
-                        logger.warning(
-                            f"[IDENTITY_CLEANUP] Eliminando oferta no coincidente de '{prev_off.store_name}' en '{prod_id}' ({prev_url})."
+                        scraped_feats: List[str] = []
+                        for o in active_offers:
+                            scraped_feats.extend(o.get("features") or [])
+                        scraped_feats.extend(item.get("features") or [])
+                        merged_features = generate_product_features(
+                            soup=None,
+                            tech_specs=merged_specs,
+                            title=canonical_title,
+                            existing_features=scraped_feats,
                         )
-                        contaminated_stores_to_delete.append(s_id)
-                        continue
-
-                    # Respuesta 200 OK ambigua (WAF/challenge/shell sin H1 ni texto de agotado): conservar oferta previa
-                    if prev_off.price and float(prev_off.price) > 0:
-                        logger.warning(
-                            f"[RETENCIÓN 200 AMBIGUO] Conservando oferta de '{prev_off.store_name}' "
-                            f"(S/ {prev_off.price:.2f}) para '{prod_id}' ante respuesta sin ficha completa."
-                        )
-                        retained_offers.append(
-                            {
-                                "store_id": prev_off.store_id,
-                                "store_name": prev_off.store_name,
-                                "title": canonical_title,
-                                "price": float(prev_off.price),
-                                "original_price": float(prev_off.original_price or prev_off.price),
-                                "offer_url": prev_url,
-                                "image_url": existing_prod.image_url if existing_prod else None,
-                                "in_stock": True,
-                                "tech_specs": tech_specs,
-                                "features": item.get("features") or [],
-                                "_retained": True,
-                            }
-                        )
-                        if s_id in store_stats:
-                            store_stats[s_id]["retained_error"] += 1
-
-                # Combinar ofertas 200 OK en stock con ofertas conservadas por fallo temporal
-                active_offers_combined = verified_offers + retained_offers
-
-                # Aplicar filtro anti-outliers inter-tienda y ordenar de menor a mayor precio
-                active_offers = validate_cross_store_prices(
-                    filter_offers_by_price_sanity(active_offers_combined)
-                )
-
-                # Aplicar baja de stock / limpieza intrusa antes de continuar si no quedaron ofertas activas
-                for s_id in out_of_stock_stores:
-                    existing_row = existing_offers_by_store.get(s_id)
-                    if existing_row is not None:
-                        existing_row.price = 0.0
-                        existing_row.is_best_price = False
-                        existing_row.in_stock = False
-                        existing_row.last_scraped_at = utc_now()
-
-                for s_id in contaminated_stores_to_delete:
-                    existing_row = existing_offers_by_store.get(s_id)
-                    if existing_row is not None:
-                        await session.delete(existing_row)
-
-                if not active_offers:
-                    if existing_prod and existing_prod.store_offers:
+                        for off in active_offers:
+                            register_verified_store_url(
+                                product_id=prod_id,
+                                store_id=off["store_id"],
+                                offer_url=off["offer_url"],
+                            )
+                        computed_payload = {
+                            "best_price": best_price,
+                            "orig_price": orig_price,
+                            "best_store": best_store,
+                            "best_url": best_offer["offer_url"],
+                            "discount": discount,
+                            "available_count": available_count,
+                            "real_image": real_image,
+                            "merged_specs": merged_specs,
+                            "merged_brand": merged_brand,
+                            "merged_features": merged_features,
+                            "active_offers": active_offers,
+                        }
+                    elif prod_snapshot and existing_offers_by_store:
                         logger.warning(
                             f"Sin ofertas activas nuevas para '{prod_id}'; preservando historial y estado sin borrar tiendas por error temporal."
                         )
+
+                    # Persistir este producto en una sesión corta nueva con reintento automático ante desconexión transitoria
+                    if out_of_stock_stores or contaminated_stores_to_delete or computed_payload is not None:
+                        async def _persist_single_product(
+                            short_session: AsyncSession,
+                            *,
+                            _prod_id: str = prod_id,
+                            _item: Dict[str, Any] = item,
+                            _canonical_title: str = canonical_title,
+                            _oos_stores: List[str] = out_of_stock_stores,
+                            _contaminated_stores: List[str] = contaminated_stores_to_delete,
+                            _payload: Optional[Dict[str, Any]] = computed_payload,
+                        ) -> int:
+                            existing_q = await short_session.execute(
+                                select(ProductEntity)
+                                .options(selectinload(ProductEntity.store_offers))
+                                .where(ProductEntity.id == _prod_id)
+                                .execution_options(populate_existing=True)
+                            )
+                            prod_entity = existing_q.scalar_one_or_none()
+                            db_offers_by_store: Dict[str, StoreOfferEntity] = {
+                                db_off.store_id: db_off
+                                for db_off in (prod_entity.store_offers if prod_entity else [])
+                            }
+
+                            for s_id in _oos_stores:
+                                existing_row = db_offers_by_store.get(s_id)
+                                if existing_row is not None:
+                                    existing_row.price = 0.0
+                                    existing_row.is_best_price = False
+                                    existing_row.in_stock = False
+                                    existing_row.last_scraped_at = utc_now()
+
+                            for s_id in _contaminated_stores:
+                                existing_row = db_offers_by_store.get(s_id)
+                                if existing_row is not None:
+                                    await short_session.delete(existing_row)
+
+                            offers_updated_here = 0
+                            if _payload is not None:
+                                if not prod_entity:
+                                    prod_entity = ProductEntity(
+                                        id=_prod_id,
+                                        title=_canonical_title,
+                                        category=_item["category"],
+                                        brand=_payload["merged_brand"],
+                                        best_price=_payload["best_price"],
+                                        original_price=_payload["orig_price"],
+                                        best_store_name=_payload["best_store"],
+                                        best_store_url=_payload["best_url"],
+                                        discount_percentage=_payload["discount"],
+                                        available_stores_count=_payload["available_count"],
+                                        image_url=_payload["real_image"],
+                                        description=_item["description"],
+                                        features_json=json.dumps(_payload["merged_features"], ensure_ascii=False),
+                                        tech_specs_json=json.dumps(_payload["merged_specs"], ensure_ascii=False),
+                                        is_favorite=False,
+                                    )
+                                    short_session.add(prod_entity)
+                                else:
+                                    prod_entity.title = _canonical_title
+                                    prod_entity.brand = _payload["merged_brand"]
+                                    prod_entity.best_price = _payload["best_price"]
+                                    prod_entity.original_price = _payload["orig_price"]
+                                    prod_entity.best_store_name = _payload["best_store"]
+                                    prod_entity.best_store_url = _payload["best_url"]
+                                    prod_entity.discount_percentage = _payload["discount"]
+                                    prod_entity.available_stores_count = _payload["available_count"]
+                                    prod_entity.features_json = json.dumps(
+                                        _payload["merged_features"], ensure_ascii=False
+                                    )
+                                    prod_entity.tech_specs_json = json.dumps(
+                                        _payload["merged_specs"], ensure_ascii=False
+                                    )
+                                    if _payload["real_image"]:
+                                        prod_entity.image_url = _payload["real_image"]
+                                    prod_entity.updated_at = utc_now()
+
+                                # UPSERT granular en store_offers por (product_id, store_id)
+                                for idx, off in enumerate(_payload["active_offers"]):
+                                    s_id = off["store_id"]
+                                    is_best = idx == 0
+                                    new_price = round(float(off["price"]), 2)
+                                    new_orig = round(float(off.get("original_price") or new_price), 2)
+                                    if new_orig < new_price:
+                                        new_orig = new_price
+
+                                    existing_row = db_offers_by_store.get(s_id)
+                                    if existing_row is not None:
+                                        if not off.get("_retained"):
+                                            existing_row.store_name = off["store_name"]
+                                            existing_row.price = new_price
+                                            existing_row.original_price = new_orig
+                                            existing_row.offer_url = off["offer_url"]
+                                            existing_row.last_scraped_at = utc_now()
+                                            offers_updated_here += 1
+                                        existing_row.is_best_price = is_best
+                                        existing_row.in_stock = True
+                                    else:
+                                        store_entity = StoreOfferEntity(
+                                            product_id=_prod_id,
+                                            store_id=s_id,
+                                            store_name=off["store_name"],
+                                            price=new_price,
+                                            original_price=new_orig,
+                                            offer_url=off["offer_url"],
+                                            is_best_price=is_best,
+                                            last_scraped_at=utc_now(),
+                                        )
+                                        store_entity.in_stock = True
+                                        short_session.add(store_entity)
+                                        offers_updated_here += 1
+
+                            await short_session.commit()
+                            return offers_updated_here
+
+                        total_offers_updated += await run_with_short_session(
+                            _persist_single_product,
+                            session_factory=eff_session_factory,
+                            max_attempts=2,
+                            operation_name=f"sync_persist_product:{prod_id}",
+                        )
+
+                    del verified_offers
+                    del active_offers
+                    gc.collect()
+                except Exception as prod_exc:
+                    failed_products_count += 1
+                    logger.error(
+                        f"[SYNC_PRODUCT_ERROR] Error imprevisto procesando producto '{prod_id}': {prod_exc}. "
+                        "Continuando con el resto del corte."
+                    )
                     continue
 
-                active_offers.sort(key=lambda x: float(x["price"]))
-                best_offer = active_offers[0]
-                best_price = round(float(best_offer["price"]), 2)
-                best_store = best_offer["store_name"]
-                orig_price = round(float(best_offer.get("original_price") or best_price), 2)
-                if orig_price < best_price:
-                    orig_price = best_price
-
-                discount = (
-                    round(((orig_price - best_price) / orig_price) * 100)
-                    if orig_price > best_price
-                    else 0
+            # Fase 3 (sesión corta): MÓDULO 4.3 — bucle independiente de historial y precio mínimo + resumen
+            async def _finalize_history_and_summary(short_session: AsyncSession) -> Tuple[int, int, int]:
+                await self._sync_all_products_history_and_min_price(session=short_session)
+                await short_session.commit()
+                prods_summary_q = await short_session.execute(select(ProductEntity))
+                all_prods_after = prods_summary_q.scalars().all()
+                updated_count = len(all_prods_after)
+                drops_count = sum(
+                    1
+                    for p in all_prods_after
+                    if (getattr(p, "price_drop_amount", 0.0) or 0.0) > 0 or p.best_price < p.original_price
                 )
-                available_count = len(active_offers)
+                days_max = max((getattr(p, "days_tracked", 1) or 1 for p in all_prods_after), default=1)
+                return updated_count, drops_count, days_max
 
-                real_image = select_best_canonical_image(active_offers)
+            updated_products_count, price_drops_count, max_days_tracked = await run_with_short_session(
+                _finalize_history_and_summary,
+                session_factory=eff_session_factory,
+                max_attempts=2,
+                operation_name="sync_finalize_history_and_summary",
+            )
 
-                merged_specs = merge_product_specs(
-                    specs_list=[o.get("tech_specs", {}) for o in active_offers],
-                    base_specs=tech_specs,
-                    title=canonical_title,
-                )
-                merged_brand = (
-                    merged_specs.get("Marca")
-                    or normalize_brand(item.get("brand"), canonical_title)
-                )
-                scraped_feats: List[str] = []
-                for o in active_offers:
-                    scraped_feats.extend(o.get("features") or [])
-                scraped_feats.extend(item.get("features") or [])
-                merged_features = generate_product_features(
-                    soup=None,
-                    tech_specs=merged_specs,
-                    title=canonical_title,
-                    existing_features=scraped_feats,
-                )
-
-                prod_entity = existing_prod
-                best_url = best_offer["offer_url"]
-
-                if not prod_entity:
-                    prod_entity = ProductEntity(
-                        id=prod_id,
-                        title=canonical_title,
-                        category=item["category"],
-                        brand=merged_brand,
-                        best_price=best_price,
-                        original_price=orig_price,
-                        best_store_name=best_store,
-                        best_store_url=best_url,
-                        discount_percentage=discount,
-                        available_stores_count=available_count,
-                        image_url=real_image,
-                        description=item["description"],
-                        features_json=json.dumps(merged_features, ensure_ascii=False),
-                        tech_specs_json=json.dumps(merged_specs, ensure_ascii=False),
-                        is_favorite=False,
-                    )
-                    session.add(prod_entity)
-                else:
-                    prod_entity.title = canonical_title
-                    prod_entity.brand = merged_brand
-                    prod_entity.best_price = best_price
-                    prod_entity.original_price = orig_price
-                    prod_entity.best_store_name = best_store
-                    prod_entity.best_store_url = best_url
-                    prod_entity.discount_percentage = discount
-                    prod_entity.available_stores_count = available_count
-                    prod_entity.features_json = json.dumps(merged_features, ensure_ascii=False)
-                    prod_entity.tech_specs_json = json.dumps(merged_specs, ensure_ascii=False)
-                    if real_image:
-                        prod_entity.image_url = real_image
-                    prod_entity.updated_at = utc_now()
-
-                # UPSERT granular en store_offers por (product_id, store_id)
-                for idx, off in enumerate(active_offers):
-                    s_id = off["store_id"]
-                    register_verified_store_url(
-                        product_id=prod_id,
-                        store_id=s_id,
-                        offer_url=off["offer_url"],
-                    )
-                    is_best = idx == 0
-                    new_price = round(float(off["price"]), 2)
-                    new_orig = round(float(off.get("original_price") or new_price), 2)
-                    if new_orig < new_price:
-                        new_orig = new_price
-
-                    existing_row = existing_offers_by_store.get(s_id)
-                    if existing_row is not None:
-                        if not off.get("_retained"):
-                            existing_row.store_name = off["store_name"]
-                            existing_row.price = new_price
-                            existing_row.original_price = new_orig
-                            existing_row.offer_url = off["offer_url"]
-                            existing_row.last_scraped_at = utc_now()
-                            total_offers_updated += 1
-                        existing_row.is_best_price = is_best
-                        existing_row.in_stock = True
-                    else:
-                        store_entity = StoreOfferEntity(
-                            product_id=prod_id,
-                            store_id=s_id,
-                            store_name=off["store_name"],
-                            price=new_price,
-                            original_price=new_orig,
-                            offer_url=off["offer_url"],
-                            is_best_price=is_best,
-                            last_scraped_at=utc_now(),
-                        )
-                        store_entity.in_stock = True
-                        session.add(store_entity)
-                        total_offers_updated += 1
-
-                del verified_offers
-                del active_offers
-                gc.collect()
-
-            await session.flush()
-
-            # MÓDULO 4.3: Ejecutar SIEMPRE al final un bucle independiente sobre TODOS los 25 productos
-            # de la tabla `products` para hacer UPSERT en price_history de today_peru y actualizar historical_min_price.
-            await self._sync_all_products_history_and_min_price(session=session)
-            await session.commit()
+            if session is not None:
+                try:
+                    session.expire_all()
+                except Exception:
+                    pass
 
             if on_cache_invalidate:
                 on_cache_invalidate()
@@ -1423,15 +1555,6 @@ class CollectorOrchestrator:
             total_duration = time.time() - start_time
             self.last_sync_timestamp = datetime.now(timezone.utc).isoformat()
             self.last_sync_date = get_today_peru()
-
-            # Calcular resumen de productos actualizados, bajadas de precio y días de historial
-            prods_summary_q = await session.execute(select(ProductEntity))
-            all_prods_after = prods_summary_q.scalars().all()
-            updated_products_count = len(all_prods_after)
-            price_drops_count = sum(
-                1 for p in all_prods_after if (getattr(p, "price_drop_amount", 0.0) or 0.0) > 0 or p.best_price < p.original_price
-            )
-            max_days_tracked = max((getattr(p, "days_tracked", 1) or 1 for p in all_prods_after), default=1)
 
             stores_to_report = (
                 [s for s in ALL_8_PERU_STORES if s in allowed_stores_set]
@@ -1446,7 +1569,8 @@ class CollectorOrchestrator:
                 )
 
             logger.info(
-                f"Sincronización en vivo finalizada en {total_duration:.2f}s. Ofertas reales verificadas: {total_offers_updated}"
+                f"Sincronización en vivo finalizada en {total_duration:.2f}s. "
+                f"Ofertas reales verificadas: {total_offers_updated} | productos_con_error={failed_products_count}"
             )
 
             return {
@@ -1541,7 +1665,7 @@ class CollectorOrchestrator:
             "recorded_date": t_iso,
         }
 
-    async def needs_scheduled_catchup(self, session: AsyncSession) -> bool:
+    async def needs_scheduled_catchup(self, session: Optional[AsyncSession] = None) -> bool:
         """
         Verifica si se requiere Catch-Up automático al despertar:
         1. Si aún no existe la fila de HOY (today_peru) en price_history, o
@@ -1551,11 +1675,21 @@ class CollectorOrchestrator:
         today_peru = get_today_peru()
         today_iso = today_peru.isoformat()
 
-        stmt = select(PriceHistoryEntity.id).where(
-            PriceHistoryEntity.recorded_date == today_iso
-        ).limit(1)
-        res = await session.execute(stmt)
-        has_today = res.scalar_one_or_none() is not None
+        async def _check_has_today(target_session: AsyncSession) -> bool:
+            stmt = select(PriceHistoryEntity.id).where(
+                PriceHistoryEntity.recorded_date == today_iso
+            ).limit(1)
+            res = await target_session.execute(stmt)
+            return res.scalar_one_or_none() is not None
+
+        if session is not None:
+            has_today = await _check_has_today(session)
+        else:
+            has_today = await run_with_short_session(
+                _check_has_today,
+                max_attempts=2,
+                operation_name="needs_scheduled_catchup",
+            )
         if not has_today:
             return True
 
@@ -1573,20 +1707,21 @@ class CollectorOrchestrator:
         except Exception:
             return False
 
-    async def needs_daily_catchup(self, session: AsyncSession) -> bool:
+    async def needs_daily_catchup(self, session: Optional[AsyncSession] = None) -> bool:
         """Alias compatible con verificaciones previas de Catch-Up."""
         return await self.needs_scheduled_catchup(session)
 
     async def run_scheduled_price_update(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession] = None,
         on_cache_invalidate: Optional[Callable[[], None]] = None,
         only_stores: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """
         Rutina programada ejecutada 4 veces al día (00:59, 06:59, 12:59 y 18:59 America/Lima)
         o en Catch-Up al despertar el contenedor:
-        1. Actualiza precios y stock en vivo con concurrencia controlada y Triple Candado de Integridad.
+        1. Actualiza precios y stock en vivo con concurrencia controlada y Triple Candado de Integridad
+           sin mantener ninguna sesión de BD abierta durante el scraping HTTP.
         2. Si una tienda se quedó SIN STOCK (in_stock == False), la desactiva automáticamente de las ofertas
            de ese producto y recalcula best_price solo entre las tiendas con stock activo.
         3. Hace UPSERT sobre la única fila de hoy en price_history guardando el mínimo intradía.
@@ -1626,10 +1761,11 @@ class CollectorOrchestrator:
                     "pruned_auto_products": promo_res.pruned_auto_products_total,
                 }
             except Exception as exc:
-                try:
-                    await session.rollback()
-                except Exception:
-                    pass
+                if session is not None:
+                    try:
+                        await session.rollback()
+                    except Exception:
+                        pass
                 logger.warning(
                     f"Auto category discovery/promotion falló sin bloquear flujo principal: {exc}"
                 )
@@ -1640,7 +1776,15 @@ class CollectorOrchestrator:
             from app.services.catalog_service import catalog_service
 
             catalog_service.invalidate_cache()
-            warmed_bytes = await catalog_service.prewarm_default_products_cache(session=session)
+            if session is not None:
+                warmed_bytes = await catalog_service.prewarm_default_products_cache(session=session)
+            else:
+                warmed_bytes = await run_with_short_session(
+                    lambda read_sess: catalog_service.prewarm_default_products_cache(session=read_sess),
+                    session_factory=ReaderSessionLocal,
+                    max_attempts=2,
+                    operation_name="prewarm_default_products_cache",
+                )
             result["cache_prewarmed_bytes"] = warmed_bytes
         except Exception as exc:
             logger.warning(f"No se pudo invalidar/pre-calentar caché de catálogo al cierre del corte: {exc}")
@@ -1651,7 +1795,7 @@ class CollectorOrchestrator:
 
     async def run_daily_price_update(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession] = None,
         on_cache_invalidate: Optional[Callable[[], None]] = None,
         only_stores: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:

@@ -243,12 +243,10 @@ async def bootstrap_worker_db() -> int:
 
 
 async def run_single_sweep(only_stores: Optional[Sequence[str]] = None) -> Dict[str, Any]:
-    """Ejecuta un barrido de recolección y actualización programada contra Neon PostgreSQL."""
-    async with WriterSessionLocal() as session:
-        return await orchestrator.run_scheduled_price_update(
-            session=session,
-            only_stores=only_stores,
-        )
+    """Ejecuta un barrido de recolección y actualización programada contra Neon PostgreSQL sin mantener sesiones abiertas durante red."""
+    return await orchestrator.run_scheduled_price_update(
+        only_stores=only_stores,
+    )
 
 
 def _truncate_label(text: str, width: int) -> str:
@@ -684,13 +682,11 @@ async def run_worker_async(
             f"tiendas={','.join(target_stores)})."
         )
 
-        async with WriterSessionLocal() as session:
-            if await orchestrator.needs_scheduled_catchup(session):
-                logger.info("Worker Catch-Up on Wakeup: ejecutando corte programado pendiente...")
-                await orchestrator.run_scheduled_price_update(
-                    session=session,
-                    only_stores=only_stores,
-                )
+        if await orchestrator.needs_scheduled_catchup():
+            logger.info("Worker Catch-Up on Wakeup: ejecutando corte programado pendiente...")
+            await orchestrator.run_scheduled_price_update(
+                only_stores=only_stores,
+            )
 
         while not stop_event.is_set():
             try:

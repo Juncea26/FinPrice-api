@@ -105,11 +105,9 @@ async def daily_scheduler_loop():
             logger.info(
                 f"¡Ventana programada alcanzada ({window_label} America/Lima)! Ejecutando actualización de precios..."
             )
-            async with WriterSessionLocal() as session:
-                await orchestrator.run_scheduled_price_update(
-                    session=session,
-                    on_cache_invalidate=catalog_service.invalidate_cache,
-                )
+            await orchestrator.run_scheduled_price_update(
+                on_cache_invalidate=catalog_service.invalidate_cache,
+            )
             await catalog_service.prewarm_default_products_cache()
             # Pausa de seguridad para no disparar dos veces en el mismo minuto
             await asyncio.sleep(65)
@@ -157,16 +155,19 @@ async def lifespan(app: FastAPI):
     await init_db()
 
     # 2. Sincronización UPSERT instantánea (< 200 ms) y purga de registros fantasma en Neon PostgreSQL
+    needs_catchup = False
     async with WriterSessionLocal() as session:
         await catalog_service.purge_ghost_community_data(session)
         synced_count = await sync_and_upsert_catalog(session=session)
         catalog_service.invalidate_cache()
-        if settings.ENABLE_INTERNAL_SCHEDULER and await orchestrator.needs_scheduled_catchup(session):
-            logger.info("Catch-Up on Wakeup: registrando corte programado pendiente para today_peru...")
-            await orchestrator.run_scheduled_price_update(
-                session=session,
-                on_cache_invalidate=catalog_service.invalidate_cache,
-            )
+        if settings.ENABLE_INTERNAL_SCHEDULER:
+            needs_catchup = await orchestrator.needs_scheduled_catchup(session)
+
+    if needs_catchup:
+        logger.info("Catch-Up on Wakeup: registrando corte programado pendiente para today_peru...")
+        await orchestrator.run_scheduled_price_update(
+            on_cache_invalidate=catalog_service.invalidate_cache,
+        )
 
     logger.info(
         f"Catálogo oficial de FinPrice sincronizado ({synced_count} productos en Neon con >= 1 tienda). Arranque instantáneo listo."

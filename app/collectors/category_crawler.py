@@ -68,7 +68,11 @@ from app.collectors.url_utils import (
     is_valid_product_image_url,
 )
 from app.collectors.validators import is_official_store_seller
-from app.core.database import WriterSessionLocal
+from app.core.database import (
+    WriterSessionLocal,
+    run_with_short_session,
+    session_factory_from_session,
+)
 from app.core.logging import get_logger
 from app.models.entities import StoreListing, utc_now_naive
 
@@ -1325,7 +1329,16 @@ async def crawl_categories(
     if max_pages < 1:
         raise ValueError("max_pages debe ser >= 1.")
 
-    eff_session_factory = session_factory or WriterSessionLocal
+    eff_session_factory = (
+        session_factory
+        or (session_factory_from_session(session) if session is not None else WriterSessionLocal)
+    )
+    if session is not None and not session.dirty and not session.new and not session.deleted:
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+
     eff_fetch_fn = fetch_fn or fetch_page
     target_stores = [s.strip().lower() for s in stores] if stores is not None else list(ALL_TECH_STORES)
     sources = get_store_category_sources(stores=target_stores, categories=categories)
@@ -1346,79 +1359,75 @@ async def crawl_categories(
             source_stats_map[key] = st
             summary.by_source.append(st)
 
-        seen_in_source: Set[str] = set()
-        source_listings: List[ScrapedListing] = []
+        try:
+            seen_in_source: Set[str] = set()
+            source_listings: List[ScrapedListing] = []
 
-        for page_num in range(1, max_pages + 1):
-            page_url = build_paginated_category_url(source, page_num)
-            try:
-                raw_payload = await eff_fetch_fn(page_url)
-            except Exception as exc:
-                logger.warning(
-                    f"Error descargando listado {source.store}/{source.category} p.{page_num} ({page_url}): {exc}"
+            # 1. Ejecutar descargas HTTP y parseo SIN mantener ninguna sesión de BD abierta
+            for page_num in range(1, max_pages + 1):
+                page_url = build_paginated_category_url(source, page_num)
+                try:
+                    raw_payload = await eff_fetch_fn(page_url)
+                except Exception as exc:
+                    logger.warning(
+                        f"Error descargando listado {source.store}/{source.category} p.{page_num} ({page_url}): {exc}"
+                    )
+                    break
+
+                if not raw_payload:
+                    break
+
+                st.pages_fetched += 1
+                parsed = parse_category_listing_page(
+                    store=source.store,
+                    html_or_json=raw_payload,
+                    page_url=page_url,
+                    category_spec=spec,
+                    is_broad_category=source.is_broad_category,
                 )
-                break
 
-            if not raw_payload:
-                break
+                st.raw_cards_seen += parsed.raw_cards_seen
+                st.discarded_marketplace += parsed.discarded_marketplace
+                st.discarded_filtered += parsed.discarded_filtered
 
-            st.pages_fetched += 1
-            parsed = parse_category_listing_page(
-                store=source.store,
-                html_or_json=raw_payload,
-                page_url=page_url,
-                category_spec=spec,
-                is_broad_category=source.is_broad_category,
+                new_in_page = 0
+                for item in parsed.listings:
+                    dedup_tok = f"{item.store_sku}|{item.url}"
+                    if dedup_tok in seen_in_source:
+                        continue
+                    seen_in_source.add(dedup_tok)
+                    source_listings.append(item)
+                    new_in_page += 1
+
+                if parsed.raw_cards_seen == 0 or new_in_page == 0:
+                    break
+
+            st.extracted_1p += len(source_listings)
+            all_listings.extend(source_listings)
+
+            # 2. Persistir este lote en una sesión corta nueva con reintento ante desconexión de Neon y cerrarla de inmediato
+            if not dry_run and source_listings:
+                batch_to_persist = list(source_listings)
+                ins, upd = await run_with_short_session(
+                    lambda short_session, _items=batch_to_persist: upsert_store_listings(short_session, _items),
+                    session_factory=eff_session_factory,
+                    max_attempts=2,
+                    operation_name=f"crawl_upsert_listings:{source.store}:{source.category}",
+                )
+                st.inserted += ins
+                st.updated += upd
+        except Exception as src_exc:
+            logger.error(
+                f"[CRAWL_SOURCE_ERROR] Error imprevisto procesando {source.store}/{source.category}: {src_exc}. "
+                "Continuando con el resto de categorías."
             )
+            continue
 
-            st.raw_cards_seen += parsed.raw_cards_seen
-            st.discarded_marketplace += parsed.discarded_marketplace
-            st.discarded_filtered += parsed.discarded_filtered
-
-            new_in_page = 0
-            for item in parsed.listings:
-                dedup_tok = f"{item.store_sku}|{item.url}"
-                if dedup_tok in seen_in_source:
-                    continue
-                seen_in_source.add(dedup_tok)
-                source_listings.append(item)
-                new_in_page += 1
-
-            if parsed.raw_cards_seen == 0 or new_in_page == 0:
-                break
-
-        st.extracted_1p += len(source_listings)
-        all_listings.extend(source_listings)
-
-    if not dry_run and all_listings:
-        # Persistir por fuente para contabilizar inserted/updated exactos por (store, category)
-        listings_by_src: Dict[Tuple[str, str], List[ScrapedListing]] = {}
-        for item in all_listings:
-            # Asociar al bucket (store, category) o al original si fue reclasificado
-            b_key = (item.store, item.category)
-            if b_key not in source_stats_map:
-                # Buscar primera fuente de esa tienda si fue reclasificado desde categoría amplia
-                b_key = next(
-                    (k for k in source_stats_map if k[0] == item.store),
-                    b_key,
-                )
-            listings_by_src.setdefault(b_key, []).append(item)
-
-        async def _persist_with_session(target_session: AsyncSession) -> None:
-            for b_key, src_items in listings_by_src.items():
-                ins, upd = await upsert_store_listings(target_session, src_items)
-                if b_key in source_stats_map:
-                    source_stats_map[b_key].inserted += ins
-                    source_stats_map[b_key].updated += upd
-                else:
-                    summary.inserted += ins
-                    summary.updated += upd
-
-        if session is not None:
-            await _persist_with_session(session)
-        else:
-            async with eff_session_factory() as owned_session:
-                await _persist_with_session(owned_session)
+    if session is not None:
+        try:
+            session.expire_all()
+        except Exception:
+            pass
 
     summary.sources_processed = len(summary.by_source)
     summary.listings = all_listings
