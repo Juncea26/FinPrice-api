@@ -47,6 +47,7 @@ from app.collectors.parsers.ripley import (
     _index_ripley_dom_links,
     _is_ripley_node_in_stock,
     _is_ripley_search_item_official,
+    _node_own_stock_state,
     clean_number as clean_ripley_number,
     resolve_ripley_available_variant,
 )
@@ -837,14 +838,15 @@ def _extract_ripley_listings(
         for item in search_items:
             result.raw_cards_seen += 1
             base_item_url = _build_ripley_item_url(item, url_by_sku, page_url)
-            var_in_stock, chosen_sku, eff_item_url, var_best_p, var_list_p, has_exp_var_stock = (
+            parent_own = _node_own_stock_state(item, 0)
+            var_in_stock, chosen_sku, _, var_best_p, var_list_p, _ = (
                 resolve_ripley_available_variant(
                     item,
                     base_url=base_item_url,
                     url_by_sku=url_by_sku,
                 )
             )
-            item_url = eff_item_url or base_item_url
+            item_url = base_item_url
             if not _is_ripley_search_item_official(item, item_url):
                 result.discarded_marketplace += 1
                 continue
@@ -870,15 +872,15 @@ def _extract_ripley_listings(
                     item_tokens.add(tok_s)
                     item_tokens.add(tok_s.rstrip("p"))
 
-            if not var_in_stock:
+            if (
+                parent_own is False
+                or not var_in_stock
+                or item.get("inStock") is False
+                or bool(item_tokens & dom_oos_skus)
+            ):
                 in_stock = False
-            elif has_exp_var_stock:
-                in_stock = True
             else:
-                in_stock = (
-                    item.get("inStock") is not False
-                    and not (item_tokens & dom_oos_skus)
-                )
+                in_stock = True
 
             img_u = None
             raw_primary = item.get("primaryImage")
@@ -902,7 +904,7 @@ def _extract_ripley_listings(
                             break
 
             raw_sku = str(
-                chosen_sku or item.get("partNumber") or item.get("parentProductID") or item.get("sku") or ""
+                item.get("partNumber") or item.get("parentProductID") or item.get("sku") or chosen_sku or ""
             ).strip()
             seller_val = str(item.get("seller") or item.get("sellerName") or "Ripley").strip()
             rip_gtin, rip_mpn = _extract_factory_codes_from_json_item(item)

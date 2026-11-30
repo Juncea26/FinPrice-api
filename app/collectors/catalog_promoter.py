@@ -1294,6 +1294,11 @@ async def promote_store_listings(
         existing_offers_map: Dict[str, StoreOfferEntity] = {
             off.store_id.lower(): off for off in (base_prod.store_offers or [])
         }
+        existing_offers_by_name: Dict[str, StoreOfferEntity] = {
+            str(off.store_name or "").strip().lower(): off
+            for off in (base_prod.store_offers or [])
+            if off.store_name
+        }
         all_offer_prices_ref = [
             float(off.price)
             for off in existing_offers_map.values()
@@ -1306,11 +1311,15 @@ async def promote_store_listings(
         )
 
         # Seleccionar el mejor candidato por tienda protegiendo:
-        # 1) Que una URL/SKU marcada in_stock=False por Fase 1 en el mismo día/corte NO se reactive (otra URL/color sí se acepta).
+        # 1) Si Fase 1 ya marcó in_stock=False para (product_id, store) hoy en Perú, NO reactivar la tienda
+        #    desde la grilla de categoría, aunque el listing traiga otra URL o SKU hijo.
         # 2) Que un store_listing más antiguo nunca pise un precio más reciente ya verificado en Fase 1.
         candidates_by_store: Dict[str, List[Tuple[_EnrichedListing, str]]] = {}
         for cand, reason in paired_list:
-            existing_off = existing_offers_map.get(cand.store)
+            existing_off = (
+                existing_offers_map.get(cand.store)
+                or existing_offers_by_name.get(str(cand.store_name or "").strip().lower())
+            )
             is_existing_oos = (
                 existing_off is not None
                 and (
@@ -1321,15 +1330,9 @@ async def promote_store_listings(
             if is_existing_oos and _is_same_peru_day_or_recent_cut(
                 existing_off.last_scraped_at, now_dt, t_peru
             ):
-                if _is_same_offer_url_or_sku(
-                    cand.store,
-                    existing_off.offer_url or "",
-                    cand.offer_url,
-                    cand.store_sku,
-                ):
-                    if not dry_run and cand.entity is not None:
-                        cand.entity.in_stock = False
-                    continue
+                if not dry_run and cand.entity is not None:
+                    cand.entity.in_stock = False
+                continue
 
             if not dry_run and cand.entity is not None:
                 cand.entity.canonical_product_id = prod_id

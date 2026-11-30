@@ -49,6 +49,8 @@ HARD_ERROR_PHRASES_RIPLEY = (
     "no hemos encontrado resultados para tu búsqueda",
     "ups! 404",
     "la página que buscas ya no existe",
+    "la página que buscas ya no se encuentra disponible",
+    "la pagina que buscas ya no se encuentra disponible",
     "no encontramos resultados",
 )
 
@@ -294,12 +296,17 @@ def _node_own_stock_state(node: Any, _depth: int = 0) -> Optional[bool]:
 
 def _is_ripley_node_in_stock(node: Any, _depth: int = 0) -> Optional[bool]:
     """
-    Evalúa disponibilidad real en nodos JSON de Ripley respetando variantes/colores:
+    Evalúa disponibilidad real en nodos JSON de Ripley respetando primero el nodo padre:
+    - Si el nodo padre ya declara falta de stock/Pronto disponible -> False inmediato.
     - Si existen variantes y todas están agotadas -> False.
     - Si alguna variante/color tiene stock comprable explícito -> True.
     """
     if not isinstance(node, dict) or _depth > 3:
         return None
+
+    own = _node_own_stock_state(node, _depth)
+    if own is False:
+        return False
 
     if _depth < 2:
         variants = _extract_ripley_variant_nodes(node)
@@ -310,7 +317,7 @@ def _is_ripley_node_in_stock(node: Any, _depth: int = 0) -> Optional[bool]:
             if any(vs is True for vs in var_states):
                 return True
 
-    return _node_own_stock_state(node, _depth)
+    return own
 
 
 def _extract_variant_sku_value(node: Dict[str, Any]) -> str:
@@ -327,46 +334,21 @@ def _build_variant_url_from_base(
     url_by_sku: Optional[Dict[str, str]] = None,
     parent_name: str = "",
 ) -> Tuple[str, str]:
-    """Construye `(variant_sku, variant_canonical_url)` para una variante comprable de Ripley."""
+    """Retorna `(variant_sku, canonical_url)` conservando siempre la URL canónica exacta de Ripley."""
     raw_sku = _extract_variant_sku_value(variant)
-    sku_map = url_by_sku or {}
+    if base_url:
+        _, clean_base = canonicalize_store_url(base_url)
+        return (raw_sku, clean_base or base_url)
 
     raw_v_url = str(variant.get("url") or variant.get("href") or variant.get("link") or "").strip()
     if raw_v_url:
-        full_u = urljoin(base_url, raw_v_url)
+        full_u = urljoin("https://simple.ripley.com.pe", raw_v_url) if raw_v_url.startswith("/") else raw_v_url
         _, clean_u = canonicalize_store_url(full_u)
         eff_u = clean_u or full_u
         eff_sku = raw_sku or _extract_url_sku_token(eff_u).upper()
         return (eff_sku, eff_u)
 
-    if raw_sku:
-        low_tok = raw_sku.lower()
-        for key_cand in (low_tok, low_tok.rstrip("p")):
-            if key_cand in sku_map:
-                return (raw_sku, sku_map[key_cand])
-
-        norm_tok = low_tok
-        if norm_tok.isdigit() and not norm_tok.startswith("pmp"):
-            norm_tok = f"{norm_tok}p"
-        if base_url:
-            base_clean = canonicalize_store_url(base_url)[1] or base_url
-            if re.search(r"-([0-9]+p?|[a-z0-9]+p)/?$", base_clean, flags=re.IGNORECASE):
-                swapped = re.sub(
-                    r"-([0-9]+p?|[a-z0-9]+p)/?$",
-                    f"-{norm_tok}",
-                    base_clean,
-                    flags=re.IGNORECASE,
-                )
-                return (raw_sku, canonicalize_store_url(swapped)[1] or swapped)
-
-        built = _build_ripley_item_url(
-            {"partNumber": raw_sku, "name": variant.get("name") or parent_name},
-            sku_map,
-            base_url,
-        )
-        return (raw_sku, built)
-
-    return ("", canonicalize_store_url(base_url)[1] or base_url)
+    return (raw_sku, "")
 
 
 def _expand_leaf_variants(variants: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -394,17 +376,19 @@ def resolve_ripley_available_variant(
     url_by_sku: Optional[Dict[str, str]] = None,
 ) -> Tuple[bool, Optional[str], str, Optional[float], Optional[float], bool]:
     """
-    Evalúa variantes/colores disponibles de un ítem o PDP de Ripley.
+    Evalúa variantes/colores disponibles de un ítem o PDP de Ripley sin reescribir su URL canónica.
     Retorna `(is_in_stock, chosen_sku, effective_url, best_price, list_price, has_explicit_variant_stock)`.
-    - Si ninguna variante/color tiene stock comprable -> `(False, None, base_url, None, None, False)`.
-    - Si una variante/color tiene stock real -> la selecciona y construye su SKU y URL.
+    - Si el nodo padre declara falta de stock (`isOutOfStock=True`, `isUnavailable=True`, `buyable=False`,
+      `"Pronto disponible"`, etc.) o todas las variantes están agotadas -> `(False, None, base_url, None, None, False)`.
+    - Si una variante/color tiene stock real -> selecciona SKU y precio conservando siempre `base_url`.
     """
-    raw_variants = _extract_ripley_variant_nodes(item)
     eff_base_url = canonicalize_store_url(base_url)[1] or base_url
+    parent_own = _node_own_stock_state(item, 0)
+    if parent_own is False:
+        return (False, None, eff_base_url, None, None, False)
+
+    raw_variants = _extract_ripley_variant_nodes(item)
     if not raw_variants:
-        own_st = _node_own_stock_state(item, 0)
-        if own_st is False:
-            return (False, None, eff_base_url, None, None, False)
         return (True, None, eff_base_url, None, None, False)
 
     flat_variants = _expand_leaf_variants(raw_variants)
@@ -412,12 +396,7 @@ def resolve_ripley_available_variant(
     if not official_variants:
         return (False, None, eff_base_url, None, None, False)
 
-    parent_own = _node_own_stock_state(item, 0)
-    if parent_own is False:
-        buyable_variants = [v for v in official_variants if _is_ripley_node_in_stock(v, 1) is True]
-    else:
-        buyable_variants = [v for v in official_variants if _is_ripley_node_in_stock(v, 1) is not False]
-
+    buyable_variants = [v for v in official_variants if _is_ripley_node_in_stock(v, 1) is not False]
     if not buyable_variants:
         return (False, None, eff_base_url, None, None, False)
 
@@ -634,8 +613,11 @@ def _resolve_ripley_pricing_and_stock(
     """
     eff_offer_url = canonicalize_store_url(offer_url)[1] or offer_url
     url_sku = _extract_url_sku_token(eff_offer_url)
+    prod_own_state = _node_own_stock_state(prod, 0)
+    if prod_own_state is False:
+        return (None, None, False, eff_offer_url)
 
-    # 1. Evaluar SKUs / variantes / colores si existen en el JSON
+    # 1. Evaluar SKUs / variantes / colores si existen en el JSON (conservando siempre eff_offer_url)
     raw_skus = _extract_ripley_variant_nodes(prod)
     chosen_price_tuple: Optional[Tuple[Optional[float], Optional[float], Optional[float]]] = None
     sku_stock_signal: Optional[bool] = None
@@ -653,7 +635,7 @@ def _resolve_ripley_pricing_and_stock(
             if active_matched:
                 target_skus = active_matched
             else:
-                # La variante de la URL actual está agotada: buscar si OTRO color/variante sí tiene stock real
+                # La variante de la URL actual está agotada: consultar si OTRO color/variante sí tiene stock real sin mutar eff_offer_url
                 alt_buyable = [s for s in sku_dicts if _is_ripley_node_in_stock(s, 1) is True]
                 if not alt_buyable:
                     return (None, None, False, eff_offer_url)
@@ -687,19 +669,7 @@ def _resolve_ripley_pricing_and_stock(
                 sku_stock_signal = True
                 best_sku_node = s
 
-        if switched_to_available_variant and best_sku_node is not None:
-            _, alt_url = _build_variant_url_from_base(
-                best_sku_node,
-                base_url=eff_offer_url,
-                parent_name=str(prod.get("name") or ""),
-            )
-            if alt_url and not is_marketplace_url("ripley", alt_url):
-                eff_offer_url = alt_url
-
     # 2. Evaluar precios a nivel producto (priorizando `prod.prices` sobre caché `parentpricestock.price`)
-    prod_own_state = _node_own_stock_state(prod, 0)
-    if prod_own_state is False and not (sku_stock_signal is True):
-        return (None, None, False, eff_offer_url)
 
     if chosen_price_tuple is None:
         direct_prices = prod.get("prices")
@@ -923,14 +893,14 @@ def _parse_ripley_search_results(
             if not _is_ripley_search_item_official(item, base_item_url):
                 continue
 
-            var_ok, _, eff_item_url, var_best_p, var_list_p, has_exp_var_stock = resolve_ripley_available_variant(
+            var_ok, _, eff_item_url, var_best_p, var_list_p, _ = resolve_ripley_available_variant(
                 item,
                 base_url=base_item_url,
                 url_by_sku=url_by_sku,
             )
-            if not var_ok or (item.get("inStock") is False and not has_exp_var_stock):
+            if not var_ok or item.get("inStock") is False:
                 continue
-            item_url = eff_item_url
+            item_url = eff_item_url or base_item_url
             if not _is_ripley_search_item_official(item, item_url):
                 continue
 
@@ -1074,9 +1044,10 @@ def parse_ripley(
         html,
         flags=re.IGNORECASE | re.DOTALL,
     ).lower()
-    if any(phrase in vis_html for phrase in HARD_ERROR_PHRASES_RIPLEY):
+    vis_text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", vis_html)).strip()
+    if any(phrase in vis_html or phrase in vis_text for phrase in HARD_ERROR_PHRASES_RIPLEY):
         return None
-    page_has_oos_banner = any(phrase in vis_html for phrase in OOS_VISIBLE_PHRASES_RIPLEY)
+    page_has_oos_banner = any(phrase in vis_html or phrase in vis_text for phrase in OOS_VISIBLE_PHRASES_RIPLEY)
 
     _, clean_offer_url = canonicalize_store_url(offer_url)
     offer_url = clean_offer_url or offer_url

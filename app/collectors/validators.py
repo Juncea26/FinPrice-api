@@ -699,6 +699,8 @@ EXPLICIT_OUT_OF_STOCK_PHRASES: Tuple[str, ...] = (
     "pronto disponible",
     "¡uy! no hemos encontrado resultados",
     "ups! 404",
+    "la página que buscas ya no se encuentra disponible",
+    "la pagina que buscas ya no se encuentra disponible",
 )
 
 # Frases de error o sin stock prohibidas en páginas en vivo (Regla 3)
@@ -707,6 +709,8 @@ FORBIDDEN_LIVE_PAGE_PHRASES: Tuple[str, ...] = (
     "no hemos encontrado resultados para tu búsqueda",
     "ups! 404",
     "la página que buscas ya no existe",
+    "la página que buscas ya no se encuentra disponible",
+    "la pagina que buscas ya no se encuentra disponible",
     "producto que buscas ya no está disponible",
     "no encontramos resultados",
     "producto sin stock :(",
