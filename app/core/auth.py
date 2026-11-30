@@ -91,6 +91,33 @@ def verify_password(password: str, password_hash: Optional[str]) -> bool:
     return hmac.compare_digest(derived, expected_dk)
 
 
+def generate_otp_code() -> str:
+    """Genera un código OTP numérico de 6 dígitos usando un CSPRNG."""
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def hash_otp_code(code: str) -> str:
+    """Hashea un código OTP con SHA-256 y salt aleatorio de 16 bytes en formato `sha256$<salt>$<digest>`."""
+    salt = secrets.token_hex(16)
+    digest = hashlib.sha256(f"{salt}:{code.strip()}".encode("utf-8")).hexdigest()
+    return f"sha256${salt}${digest}"
+
+
+def verify_otp_code(code: str, code_hash: Optional[str]) -> bool:
+    """Verifica un código OTP en tiempo constante contra su hash SHA-256 con salt."""
+    cleaned_code = (code or "").strip()
+    if not cleaned_code or not code_hash:
+        return False
+    parts = code_hash.split("$")
+    if len(parts) != 3 or parts[0] != "sha256":
+        return False
+    salt, expected_digest = parts[1], parts[2]
+    if not salt or not expected_digest:
+        return False
+    computed_digest = hashlib.sha256(f"{salt}:{cleaned_code}".encode("utf-8")).hexdigest()
+    return hmac.compare_digest(computed_digest, expected_digest)
+
+
 def create_access_token(
     user_id: str,
     email: str,

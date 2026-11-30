@@ -24,11 +24,18 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.core.auth import create_access_token, hash_password, verify_password
+from app.core.auth import (
+    create_access_token,
+    hash_password,
+    verify_otp_code,
+    verify_password,
+)
 from app.core.config import settings
 from app.core.database import Base, _ensure_new_columns, get_read_db, get_write_db
+from app.core.email_service import BREVO_SMTP_EMAIL_URL, send_otp_email
 from app.core.security import rate_limiter
 from app.models.entities import (
+    EmailOtp,
     PaymentTransaction,
     ProductEntity,
     StoreOfferEntity,
@@ -73,6 +80,9 @@ async def auth_test_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(settings, "JWT_SECRET_KEY", "test_jwt_secret_key_for_finprice_2026")
     monkeypatch.setattr(settings, "JWT_EXPIRE_DAYS", 30)
+    monkeypatch.setattr(settings, "BREVO_API_KEY", None)
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", None)
+    monkeypatch.setattr(settings, "OTP_EXPIRE_MINUTES", 10)
     rate_limiter.reset()
     catalog_service.invalidate_cache()
 
@@ -97,10 +107,18 @@ async def test_init_db_creates_new_tables_idempotently(auth_test_env):
     _, _, test_engine = auth_test_env
     async with test_engine.begin() as conn:
         table_names = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
+        user_cols = await conn.run_sync(
+            lambda c: {col["name"] for col in inspect(c).get_columns("users")}
+        )
 
-    assert {"users", "subscriptions", "payment_transactions", "subscription_feedback"}.issubset(
-        table_names
-    )
+    assert {
+        "users",
+        "email_otps",
+        "subscriptions",
+        "payment_transactions",
+        "subscription_feedback",
+    }.issubset(table_names)
+    assert "email_verified" in user_cols
 
 
 def test_pbkdf2_password_hashing_and_constant_time_verification():
@@ -301,8 +319,9 @@ async def test_google_sign_in_valid_invalid_and_account_linking(auth_test_env, m
             ).scalar_one()
             assert u_google.password_hash is None
             assert u_google.google_sub == "google_sub_1001"
+            assert u_google.email_verified is True
 
-        # 5. Vincular google_sub a usuario previamente registrado por correo
+        # 5. Vincular google_sub a usuario previamente registrado por correo (incluso si estaba sin verificar)
         r_reg = await client.post(
             "/api/v1/auth/register",
             json={
@@ -314,6 +333,13 @@ async def test_google_sign_in_valid_invalid_and_account_linking(auth_test_env, m
         assert r_reg.status_code == 201
         existing_id = r_reg.json()["user"]["id"]
 
+        async with SessionMaker() as s:
+            u_existing = (
+                await s.execute(select(User).where(User.id == existing_id))
+            ).scalar_one()
+            u_existing.email_verified = False
+            await s.commit()
+
         r_linked = await client.post(
             "/api/v1/auth/google",
             json={"id_token": "link_existing_email_token"},
@@ -321,6 +347,13 @@ async def test_google_sign_in_valid_invalid_and_account_linking(auth_test_env, m
         assert r_linked.status_code == 200
         assert r_linked.json()["user"]["id"] == existing_id
         assert r_linked.json()["user"]["avatar_url"] == "https://lh3.googleusercontent.com/a/linked.png"
+        assert r_linked.json()["user"]["email_verified"] is True
+
+        async with SessionMaker() as s:
+            u_linked_db = (
+                await s.execute(select(User).where(User.id == existing_id))
+            ).scalar_one()
+            assert u_linked_db.email_verified is True
 
 
 @pytest.mark.asyncio
@@ -680,3 +713,563 @@ async def test_products_preferred_categories_prioritization_and_cache_safety(aut
     res_single_cat = await client.get("/api/v1/products?category=Smartphones&preferred_categories=Televisores")
     assert res_single_cat.status_code == 200
     assert [p["id"] for p in res_single_cat.json()] == ["prod_pref_phone"]
+
+
+@pytest.mark.asyncio
+async def test_email_service_brevo_http_and_missing_config(monkeypatch, caplog):
+    secret_key = "xkeysib-super-secret-value-999"
+    monkeypatch.setattr(settings, "BREVO_API_KEY", secret_key)
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", None)
+    monkeypatch.setattr(settings, "BREVO_SENDER_NAME", "FinPrice")
+    monkeypatch.setattr(settings, "OTP_EXPIRE_MINUTES", 10)
+
+    with caplog.at_level("WARNING"):
+        sent_missing = await send_otp_email(
+            to_email="usuario@finprice.pe",
+            code="123456",
+            purpose="verify_email",
+            full_name="Ana López",
+        )
+    assert sent_missing is False
+    assert secret_key not in caplog.text
+    assert "123456" not in caplog.text
+    assert "BREVO_SENDER_EMAIL" in caplog.text
+
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", "no-reply@finprice.pe")
+    captured_requests = []
+
+    async def fake_brevo_post_ok(self, url, headers=None, json=None, **kwargs):
+        captured_requests.append({"url": url, "headers": headers, "json": json})
+        return httpx.Response(201, json={"messageId": "<msg-123@brevo>"})
+
+    with patch.object(httpx.AsyncClient, "post", new=fake_brevo_post_ok):
+        ok = await send_otp_email(
+            to_email="usuario@finprice.pe",
+            code="654321",
+            purpose="verify_email",
+            full_name="Ana López",
+        )
+    assert ok is True
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req["url"] == BREVO_SMTP_EMAIL_URL
+    assert req["headers"] == {
+        "api-key": secret_key,
+        "accept": "application/json",
+        "content-type": "application/json",
+    }
+    assert req["json"]["sender"] == {"name": "FinPrice", "email": "no-reply@finprice.pe"}
+    assert req["json"]["to"] == [{"email": "usuario@finprice.pe"}]
+    assert "verificación" in req["json"]["subject"].lower()
+    assert "654321" in req["json"]["htmlContent"]
+    assert "10 minutos" in req["json"]["htmlContent"]
+
+    async def fake_brevo_post_500(self, url, headers=None, json=None, **kwargs):
+        return httpx.Response(500, json={"message": "Internal Error"})
+
+    with patch.object(httpx.AsyncClient, "post", new=fake_brevo_post_500):
+        fail_500 = await send_otp_email(
+            to_email="usuario@finprice.pe",
+            code="111222",
+            purpose="reset_password",
+        )
+    assert fail_500 is False
+
+    async def fake_brevo_post_net_error(self, url, headers=None, json=None, **kwargs):
+        raise httpx.ConnectError("network down")
+
+    with patch.object(httpx.AsyncClient, "post", new=fake_brevo_post_net_error):
+        fail_net = await send_otp_email(
+            to_email="usuario@finprice.pe",
+            code="333444",
+            purpose="reset_password",
+        )
+    assert fail_net is False
+
+
+@pytest.mark.asyncio
+async def test_register_email_otp_verification_flow_with_brevo(auth_test_env, monkeypatch):
+    client, SessionMaker, _ = auth_test_env
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "xkeysib-test-key")
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", "no-reply@finprice.pe")
+    monkeypatch.setattr(settings, "OTP_EXPIRE_MINUTES", 10)
+
+    sent_emails = []
+
+    async def fake_send_otp_email(to_email: str, code: str, purpose: str, full_name=None) -> bool:
+        sent_emails.append(
+            {
+                "to_email": to_email,
+                "code": code,
+                "purpose": purpose,
+                "full_name": full_name,
+            }
+        )
+        return True
+
+    with patch("app.api.v1.auth.send_otp_email", side_effect=fake_send_otp_email):
+        # 1. Registro con Brevo activo -> requires_email_verification=True, access_token=None
+        reg1 = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Lucía Torres",
+                "email": "lucia@finprice.pe",
+                "password": "Password123!",
+                "preferred_categories": ["Smartphones"],
+            },
+        )
+        assert reg1.status_code == 201
+        d1 = reg1.json()
+        assert d1["requires_email_verification"] is True
+        assert d1["email"] == "lucia@finprice.pe"
+        assert d1["message"] == "Te enviamos un código de 6 dígitos a tu correo."
+        assert d1["access_token"] is None
+        assert d1["user"]["email_verified"] is False
+        assert len(sent_emails) == 1
+        first_code = sent_emails[-1]["code"]
+        assert len(first_code) == 6 and first_code.isdigit()
+        assert sent_emails[-1]["purpose"] == "verify_email"
+
+        # Verificar que la BD nunca guarda el código en texto plano
+        async with SessionMaker() as s:
+            otp_rows = (
+                await s.execute(
+                    select(EmailOtp)
+                    .where(EmailOtp.email == "lucia@finprice.pe")
+                    .order_by(EmailOtp.created_at.desc())
+                )
+            ).scalars().all()
+            assert len(otp_rows) == 1
+            assert otp_rows[0].code_hash != first_code
+            assert verify_otp_code(first_code, otp_rows[0].code_hash) is True
+
+        # 2. Re-registro del mismo correo sin verificar actualiza nombre/clave y reenvía nuevo OTP
+        reg2 = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Lucía Torres Mendoza",
+                "email": "lucia@finprice.pe",
+                "password": "NuevaPassword123!",
+            },
+        )
+        assert reg2.status_code == 201
+        assert reg2.json()["requires_email_verification"] is True
+        assert reg2.json()["user"]["full_name"] == "Lucía Torres Mendoza"
+        assert len(sent_emails) == 2
+        second_code = sent_emails[-1]["code"]
+
+        # 3. Login bloqueado con 403 antes de verificar (pero clave incorrecta sigue dando 401)
+        login_wrong_pw = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "lucia@finprice.pe", "password": "Password123!"},
+        )
+        assert login_wrong_pw.status_code == 401
+
+        login_unverified = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "lucia@finprice.pe", "password": "NuevaPassword123!"},
+        )
+        assert login_unverified.status_code == 403
+        l_body = login_unverified.json()
+        assert l_body["detail"] == "Debes verificar tu correo antes de iniciar sesión."
+        assert l_body["requires_email_verification"] is True
+        assert l_body["email"] == "lucia@finprice.pe"
+
+        # 4. Reenvío dentro de 60s -> 429; tras pasar 60s -> 200 y nuevo OTP
+        resend_too_fast = await client.post(
+            "/api/v1/auth/resend-verification",
+            json={"email": "lucia@finprice.pe"},
+        )
+        assert resend_too_fast.status_code == 429
+
+        async with SessionMaker() as s:
+            all_otps = (
+                await s.execute(
+                    select(EmailOtp).where(EmailOtp.email == "lucia@finprice.pe")
+                )
+            ).scalars().all()
+            backdated = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=65)
+            for row in all_otps:
+                row.created_at = backdated
+            await s.commit()
+
+        resend_ok = await client.post(
+            "/api/v1/auth/resend-verification",
+            json={"email": "lucia@finprice.pe"},
+        )
+        assert resend_ok.status_code == 200
+        assert len(sent_emails) == 3
+        active_code = sent_emails[-1]["code"]
+        assert second_code != ""
+
+        # 5. Código incorrecto incrementa attempts y falla con 400
+        wrong_code = "000000" if active_code != "000000" else "999999"
+        verify_bad = await client.post(
+            "/api/v1/auth/verify-email",
+            json={"email": "lucia@finprice.pe", "code": wrong_code},
+        )
+        assert verify_bad.status_code == 400
+
+        async with SessionMaker() as s:
+            latest_after_bad = (
+                await s.execute(
+                    select(EmailOtp)
+                    .where(
+                        EmailOtp.email == "lucia@finprice.pe",
+                        EmailOtp.used_at.is_(None),
+                    )
+                    .order_by(EmailOtp.created_at.desc())
+                )
+            ).scalar_one()
+            assert latest_after_bad.attempts == 1
+
+        # 6. Verificación exitosa con código correcto -> devuelve JWT y desbloquea login
+        verify_ok = await client.post(
+            "/api/v1/auth/verify-email",
+            json={"email": "lucia@finprice.pe", "code": active_code},
+        )
+        assert verify_ok.status_code == 200
+        v_data = verify_ok.json()
+        assert v_data["token_type"] == "bearer"
+        assert v_data["access_token"].count(".") == 2
+        assert v_data["user"]["email_verified"] is True
+
+        async with SessionMaker() as s:
+            used_otp = (
+                await s.execute(
+                    select(EmailOtp)
+                    .where(EmailOtp.email == "lucia@finprice.pe")
+                    .order_by(EmailOtp.created_at.desc())
+                )
+            ).scalars().first()
+            assert used_otp is not None
+            assert used_otp.used_at is not None
+
+        # 7. Reutilizar el mismo OTP ya usado -> 400
+        verify_reuse = await client.post(
+            "/api/v1/auth/verify-email",
+            json={"email": "lucia@finprice.pe", "code": active_code},
+        )
+        assert verify_reuse.status_code == 400
+
+        # 8. Login ahora funciona -> 200
+        login_ok = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "lucia@finprice.pe", "password": "NuevaPassword123!"},
+        )
+        assert login_ok.status_code == 200
+        assert login_ok.json()["access_token"].count(".") == 2
+
+        # 9. Re-registrar correo ya verificado -> 409 Conflict
+        reg_dup = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Lucía Duplicada",
+                "email": "lucia@finprice.pe",
+                "password": "OtraPassword123!",
+            },
+        )
+        assert reg_dup.status_code == 409
+
+        # 10. Límite de intentos (attempts == 5) y expiración rechazan incluso código válido con 400
+        reg_limit = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Usuario Límite",
+                "email": "limite@finprice.pe",
+                "password": "Password123!",
+            },
+        )
+        assert reg_limit.status_code == 201
+        limit_code = sent_emails[-1]["code"]
+        bad_limit_code = "000000" if limit_code != "000000" else "999999"
+        for _ in range(5):
+            r_try = await client.post(
+                "/api/v1/auth/verify-email",
+                json={"email": "limite@finprice.pe", "code": bad_limit_code},
+            )
+            assert r_try.status_code == 400
+
+        r_locked = await client.post(
+            "/api/v1/auth/verify-email",
+            json={"email": "limite@finprice.pe", "code": limit_code},
+        )
+        assert r_locked.status_code == 400
+
+        reg_exp = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Usuario Expirado",
+                "email": "expirado@finprice.pe",
+                "password": "Password123!",
+            },
+        )
+        assert reg_exp.status_code == 201
+        exp_code = sent_emails[-1]["code"]
+        async with SessionMaker() as s:
+            exp_otp = (
+                await s.execute(
+                    select(EmailOtp)
+                    .where(
+                        EmailOtp.email == "expirado@finprice.pe",
+                        EmailOtp.used_at.is_(None),
+                    )
+                    .order_by(EmailOtp.created_at.desc())
+                )
+            ).scalar_one()
+            exp_otp.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1)
+            await s.commit()
+
+        r_expired = await client.post(
+            "/api/v1/auth/verify-email",
+            json={"email": "expirado@finprice.pe", "code": exp_code},
+        )
+        assert r_expired.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_forgot_and_reset_password_otp_flow(auth_test_env, monkeypatch):
+    client, SessionMaker, _ = auth_test_env
+
+    # Crear usuario inicial con el flujo legado (sin Brevo aún)
+    reg = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "full_name": "Diego Paredes",
+            "email": "diego@finprice.pe",
+            "password": "ClaveInicial123!",
+        },
+    )
+    assert reg.status_code == 201
+
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "xkeysib-test-key")
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", "no-reply@finprice.pe")
+    monkeypatch.setattr(settings, "OTP_EXPIRE_MINUTES", 10)
+
+    sent_emails = []
+
+    async def fake_send_otp_email(to_email: str, code: str, purpose: str, full_name=None) -> bool:
+        sent_emails.append(
+            {
+                "to_email": to_email,
+                "code": code,
+                "purpose": purpose,
+                "full_name": full_name,
+            }
+        )
+        return True
+
+    generic_msg = "Si el correo está registrado, te enviamos un código de 6 dígitos."
+
+    with patch("app.api.v1.auth.send_otp_email", side_effect=fake_send_otp_email):
+        # 1. Correo inexistente responde 200 genérico sin enviar correo
+        fp_unknown = await client.post(
+            "/api/v1/auth/forgot-password",
+            json={"email": "noexiste@finprice.pe"},
+        )
+        assert fp_unknown.status_code == 200
+        assert fp_unknown.json()["message"] == generic_msg
+        assert len(sent_emails) == 0
+
+        # 2. Correo registrado responde 200 genérico y envía OTP reset_password
+        fp_ok = await client.post(
+            "/api/v1/auth/forgot-password",
+            json={"email": "diego@finprice.pe"},
+        )
+        assert fp_ok.status_code == 200
+        assert fp_ok.json()["message"] == generic_msg
+        assert len(sent_emails) == 1
+        assert sent_emails[0]["purpose"] == "reset_password"
+        reset_code = sent_emails[0]["code"]
+        assert len(reset_code) == 6 and reset_code.isdigit()
+
+        # 3. Segunda solicitud inmediata dentro de 60s respeta cooldown (no envía segundo correo)
+        fp_cooldown = await client.post(
+            "/api/v1/auth/forgot-password",
+            json={"email": "diego@finprice.pe"},
+        )
+        assert fp_cooldown.status_code == 200
+        assert fp_cooldown.json()["message"] == generic_msg
+        assert len(sent_emails) == 1
+
+        # 4. Nueva contraseña < 8 caracteres -> 422
+        reset_short_pw = await client.post(
+            "/api/v1/auth/reset-password",
+            json={
+                "email": "diego@finprice.pe",
+                "code": reset_code,
+                "new_password": "123",
+            },
+        )
+        assert reset_short_pw.status_code == 422
+
+        # 5. Código incorrecto -> 400 e incrementa attempts
+        bad_code = "000000" if reset_code != "000000" else "999999"
+        reset_bad_code = await client.post(
+            "/api/v1/auth/reset-password",
+            json={
+                "email": "diego@finprice.pe",
+                "code": bad_code,
+                "new_password": "NuevaClaveSegura456!",
+            },
+        )
+        assert reset_bad_code.status_code == 400
+
+        async with SessionMaker() as s:
+            otp_row = (
+                await s.execute(
+                    select(EmailOtp)
+                    .where(
+                        EmailOtp.email == "diego@finprice.pe",
+                        EmailOtp.purpose == "reset_password",
+                    )
+                )
+            ).scalar_one()
+            assert otp_row.attempts == 1
+
+        # 6. OTP válido cambia contraseña, marca email_verified=True y used_at
+        reset_ok = await client.post(
+            "/api/v1/auth/reset-password",
+            json={
+                "email": "diego@finprice.pe",
+                "code": reset_code,
+                "new_password": "NuevaClaveSegura456!",
+            },
+        )
+        assert reset_ok.status_code == 200
+
+        async with SessionMaker() as s:
+            otp_after = (
+                await s.execute(
+                    select(EmailOtp)
+                    .where(
+                        EmailOtp.email == "diego@finprice.pe",
+                        EmailOtp.purpose == "reset_password",
+                    )
+                )
+            ).scalar_one()
+            assert otp_after.used_at is not None
+            user_after = (
+                await s.execute(select(User).where(User.email == "diego@finprice.pe"))
+            ).scalar_one()
+            assert user_after.email_verified is True
+
+        # 7. Rechaza clave anterior (401) y permite login con la nueva clave (200)
+        login_old = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "diego@finprice.pe", "password": "ClaveInicial123!"},
+        )
+        assert login_old.status_code == 401
+
+        login_new = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "diego@finprice.pe", "password": "NuevaClaveSegura456!"},
+        )
+        assert login_new.status_code == 200
+        assert login_new.json()["access_token"].count(".") == 2
+
+        # 8. Reutilizar el OTP de reset ya consumido -> 400
+        reset_reuse = await client.post(
+            "/api/v1/auth/reset-password",
+            json={
+                "email": "diego@finprice.pe",
+                "code": reset_code,
+                "new_password": "OtraClaveMas789!",
+            },
+        )
+        assert reset_reuse.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_otp_failure_rollback_unverified_reset_and_account_cleanup(auth_test_env, monkeypatch):
+    client, SessionMaker, _ = auth_test_env
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "xkeysib-test-key")
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", "no-reply@finprice.pe")
+    monkeypatch.setattr(settings, "OTP_EXPIRE_MINUTES", 10)
+
+    # 1. Si falla Brevo al registrar -> 503 y elimina OTP para no bloquear resend inmediato
+    with patch("app.api.v1.auth.send_otp_email", return_value=False):
+        r_fail = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Elena Vega",
+                "email": "elena@finprice.pe",
+                "password": "ClaveElena123!",
+            },
+        )
+        assert r_fail.status_code == 503
+
+    async with SessionMaker() as s:
+        otps_after_fail = (
+            await s.execute(select(EmailOtp).where(EmailOtp.email == "elena@finprice.pe"))
+        ).scalars().all()
+        assert len(otps_after_fail) == 0
+
+    sent_emails = []
+
+    async def capture_send(to_email: str, code: str, purpose: str, full_name=None) -> bool:
+        sent_emails.append({"to_email": to_email, "code": code, "purpose": purpose})
+        return True
+
+    with patch("app.api.v1.auth.send_otp_email", side_effect=capture_send):
+        # 2. Reenvío inmediato funciona porque no quedó OTP bloqueando el cooldown
+        r_resend = await client.post(
+            "/api/v1/auth/resend-verification",
+            json={"email": "elena@finprice.pe"},
+        )
+        assert r_resend.status_code == 200
+        assert len(sent_emails) == 1
+        assert sent_emails[0]["purpose"] == "verify_email"
+
+        # 3. Cuenta aún sin verificar hace forgot-password + reset-password -> marca email_verified=True
+        r_fp = await client.post(
+            "/api/v1/auth/forgot-password",
+            json={"email": "elena@finprice.pe"},
+        )
+        assert r_fp.status_code == 200
+        assert len(sent_emails) == 2
+        assert sent_emails[1]["purpose"] == "reset_password"
+        reset_code = sent_emails[1]["code"]
+
+        r_rp = await client.post(
+            "/api/v1/auth/reset-password",
+            json={
+                "email": "elena@finprice.pe",
+                "code": reset_code,
+                "new_password": "ClaveElenaNueva123!",
+            },
+        )
+        assert r_rp.status_code == 200
+
+        # Verificar que el OTP de verify_email pendiente también quedó invalidado
+        async with SessionMaker() as s:
+            verify_otps = (
+                await s.execute(
+                    select(EmailOtp).where(
+                        EmailOtp.email == "elena@finprice.pe",
+                        EmailOtp.purpose == "verify_email",
+                    )
+                )
+            ).scalars().all()
+            assert len(verify_otps) == 1
+            assert verify_otps[0].used_at is not None
+
+        # 4. Login funciona con la nueva contraseña y DELETE /me limpia email_otps
+        r_login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "elena@finprice.pe", "password": "ClaveElenaNueva123!"},
+        )
+        assert r_login.status_code == 200
+        token = r_login.json()["access_token"]
+
+        r_del = await client.delete(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert r_del.status_code == 200
+
+        async with SessionMaker() as s:
+            remaining_otps = (
+                await s.execute(select(EmailOtp).where(EmailOtp.email == "elena@finprice.pe"))
+            ).scalars().all()
+            assert len(remaining_otps) == 0

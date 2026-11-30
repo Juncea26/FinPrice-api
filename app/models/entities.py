@@ -9,7 +9,7 @@ Tablas:
 - community_posts: Publicaciones de la comunidad con soporte para crear, listar y editar.
 - complaints: Libro de Reclamaciones virtual y registro de quejas/reclamos formal.
 - cancellation_suggestions: Sugerencias y motivos de cancelación de suscripción.
-- users, subscriptions, payment_transactions, subscription_feedback: Cuentas, suscripciones y feedback.
+- users, email_otps, subscriptions, payment_transactions, subscription_feedback: Cuentas, OTPs, suscripciones y feedback.
 """
 from datetime import datetime, timezone
 import uuid
@@ -285,6 +285,7 @@ class User(Base):
     avatar_url = Column(String(700), nullable=True)
     preferred_categories_json = Column(Text, nullable=False, default="[]")
     is_active = Column(Boolean, nullable=False, default=True)
+    email_verified = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, nullable=False, default=utc_now_naive)
     updated_at = Column(
         DateTime,
@@ -372,3 +373,22 @@ class SubscriptionFeedback(Base):
     reason = Column(String(255), nullable=False)
     comment = Column(Text, nullable=True)
     created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+
+
+class EmailOtp(Base):
+    """Códigos OTP de 6 dígitos (almacenados como hash SHA-256 con salt) para verificación y recuperación."""
+
+    __tablename__ = "email_otps"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    email = Column(String(255), nullable=False, index=True)
+    purpose = Column(String(32), nullable=False, index=True)  # 'verify_email' | 'reset_password'
+    code_hash = Column(String(255), nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+
+    __table_args__ = (
+        Index("ix_email_otps_email_purpose_created", "email", "purpose", "created_at"),
+    )

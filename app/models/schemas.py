@@ -426,6 +426,20 @@ class CategoriesResponseSchema(BaseModel):
 _EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 
 
+def _normalize_valid_email(value: str) -> str:
+    cleaned = value.strip().lower()
+    if not _EMAIL_PATTERN.match(cleaned):
+        raise ValueError("Formato de correo electrónico inválido.")
+    return cleaned
+
+
+def _normalize_otp_code(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("El código de verificación es requerido.")
+    return cleaned
+
+
 class UserProfileSchema(BaseModel):
     id: str
     email: str
@@ -433,6 +447,7 @@ class UserProfileSchema(BaseModel):
     avatar_url: Optional[str] = None
     preferred_categories: List[str] = Field(default_factory=list)
     is_active: bool = True
+    email_verified: bool = True
     created_at: Optional[str] = None
     plan: str = "free"
     subscription_status: str = "active"
@@ -446,6 +461,15 @@ class AuthTokenResponseSchema(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserProfileSchema
+
+
+class RegisterResponseSchema(BaseModel):
+    access_token: Optional[str] = None
+    token_type: str = "bearer"
+    user: UserProfileSchema
+    requires_email_verification: bool = False
+    email: Optional[str] = None
+    message: Optional[str] = None
 
 
 class RegisterRequestSchema(BaseModel):
@@ -465,10 +489,7 @@ class RegisterRequestSchema(BaseModel):
     @field_validator("email")
     @classmethod
     def validate_email(cls, v: str) -> str:
-        cleaned = v.strip().lower()
-        if not _EMAIL_PATTERN.match(cleaned):
-            raise ValueError("Formato de correo electrónico inválido.")
-        return cleaned
+        return _normalize_valid_email(v)
 
 
 class LoginRequestSchema(BaseModel):
@@ -478,10 +499,60 @@ class LoginRequestSchema(BaseModel):
     @field_validator("email")
     @classmethod
     def normalize_email(cls, v: str) -> str:
-        cleaned = v.strip().lower()
-        if not _EMAIL_PATTERN.match(cleaned):
-            raise ValueError("Formato de correo electrónico inválido.")
-        return cleaned
+        return _normalize_valid_email(v)
+
+
+class VerifyEmailRequestSchema(BaseModel):
+    email: str = Field(..., max_length=255)
+    code: str = Field(..., min_length=1, max_length=16)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        return _normalize_valid_email(v)
+
+    @field_validator("code")
+    @classmethod
+    def validate_code(cls, v: str) -> str:
+        return _normalize_otp_code(v)
+
+
+class ResendVerificationRequestSchema(BaseModel):
+    email: str = Field(..., max_length=255)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        return _normalize_valid_email(v)
+
+
+class ForgotPasswordRequestSchema(BaseModel):
+    email: str = Field(..., max_length=255)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        return _normalize_valid_email(v)
+
+
+class ResetPasswordRequestSchema(BaseModel):
+    email: str = Field(..., max_length=255)
+    code: str = Field(..., min_length=1, max_length=16)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        return _normalize_valid_email(v)
+
+    @field_validator("code")
+    @classmethod
+    def validate_code(cls, v: str) -> str:
+        return _normalize_otp_code(v)
+
+
+class MessageResponseSchema(BaseModel):
+    message: str
 
 
 class GoogleAuthRequestSchema(BaseModel):

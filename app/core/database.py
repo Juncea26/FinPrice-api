@@ -270,11 +270,14 @@ def _ensure_new_columns(sync_conn) -> None:
                 sync_conn.execute(text("ALTER TABLE users ADD COLUMN avatar_url VARCHAR(700)"))
             if "is_active" not in user_cols:
                 sync_conn.execute(text("ALTER TABLE users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
+            if "email_verified" not in user_cols:
+                sync_conn.execute(text("ALTER TABLE users ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT 1"))
         else:
             sync_conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS preferred_categories_json TEXT NOT NULL DEFAULT '[]'"))
             sync_conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub VARCHAR(255)"))
             sync_conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(700)"))
             sync_conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE"))
+            sync_conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE"))
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_email ON users (email)"))
         sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub)"))
 
@@ -287,6 +290,10 @@ def _ensure_new_columns(sync_conn) -> None:
 
     if "subscription_feedback" in existing_tables:
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_subscription_feedback_user_id ON subscription_feedback (user_id)"))
+
+    if "email_otps" in existing_tables:
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_email_otps_email ON email_otps (email)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_email_otps_email_purpose_created ON email_otps (email, purpose, created_at)"))
 
 
 async def _configure_postgres_readonly_role() -> None:

@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     GOOGLE_WEB_CLIENT_ID: Optional[str] = None
     ALLOWED_ORIGINS: Union[str, List[str]] = "*"
 
+    # Correo transaccional (Brevo API v3) y OTP
+    BREVO_API_KEY: Optional[str] = None
+    BREVO_SENDER_EMAIL: Optional[str] = None
+    BREVO_SENDER_NAME: str = "FinPrice"
+    OTP_EXPIRE_MINUTES: int = 10
+
     # Base de datos asíncrona real (lee de variable de entorno o .env, fallback a SQLite local)
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./finprice.db")
     WRITER_DATABASE_URL: str = os.getenv("WRITER_DATABASE_URL", "")
@@ -57,13 +63,37 @@ class Settings(BaseSettings):
     PERU_PROXY_URL: Optional[str] = None
     PERU_PROXY_STORES: str = "ripley,efe,curacao"
 
-    @field_validator("JWT_SECRET_KEY", "GOOGLE_WEB_CLIENT_ID", mode="before")
+    @field_validator(
+        "JWT_SECRET_KEY",
+        "GOOGLE_WEB_CLIENT_ID",
+        "BREVO_API_KEY",
+        "BREVO_SENDER_EMAIL",
+        mode="before",
+    )
     @classmethod
     def parse_optional_auth_strings(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
             return None
         cleaned = str(v).strip()
         return cleaned if cleaned else None
+
+    @field_validator("BREVO_SENDER_NAME", mode="before")
+    @classmethod
+    def parse_brevo_sender_name(cls, v: Optional[str]) -> str:
+        if v is None:
+            return "FinPrice"
+        cleaned = str(v).strip()
+        return cleaned if cleaned else "FinPrice"
+
+    @field_validator("OTP_EXPIRE_MINUTES", mode="before")
+    @classmethod
+    def parse_otp_expire_minutes(cls, v: Union[int, str, None]) -> int:
+        if v is None:
+            return 10
+        if isinstance(v, str) and not v.strip():
+            return 10
+        parsed = int(v)
+        return max(1, parsed)
 
     @field_validator("PERU_PROXY_URL", mode="before")
     @classmethod

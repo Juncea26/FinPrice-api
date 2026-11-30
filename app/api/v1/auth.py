@@ -1,10 +1,11 @@
 """
-Endpoints de cuentas reales (registro, login, Google Sign-In, perfil, preferencias,
-eliminación de cuenta) y cancelación de suscripciones con feedback persistido en Neon.
+Endpoints de cuentas reales (registro, verificación OTP, login, recuperación de contraseña,
+Google Sign-In, perfil, preferencias, eliminación de cuenta) y cancelación de suscripciones.
 """
+from datetime import datetime, timedelta, timezone
 import json
 import uuid
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
@@ -16,15 +17,21 @@ from sqlalchemy.orm import selectinload
 from app.core.auth import (
     compute_subscription_state,
     create_access_token,
+    generate_otp_code,
     get_current_user,
+    hash_otp_code,
     hash_password,
     verify_google_id_token,
+    verify_otp_code,
     verify_password,
 )
+from app.core.config import settings
 from app.core.database import get_write_db
+from app.core.email_service import is_brevo_configured, send_otp_email
 from app.core.logging import get_logger
 from app.core.security import CONTROL_CHAR_REGEX, HTML_TAG_REGEX
 from app.models.entities import (
+    EmailOtp,
     PaymentTransaction,
     Subscription,
     SubscriptionFeedback,
@@ -37,17 +44,144 @@ from app.models.schemas import (
     CancelSubscriptionResponseSchema,
     DeleteAccountRequestSchema,
     DeleteAccountResponseSchema,
+    ForgotPasswordRequestSchema,
     GoogleAuthRequestSchema,
     LoginRequestSchema,
+    MessageResponseSchema,
     RegisterRequestSchema,
+    RegisterResponseSchema,
+    ResendVerificationRequestSchema,
+    ResetPasswordRequestSchema,
     UpdatePreferencesRequestSchema,
     UserProfileSchema,
+    VerifyEmailRequestSchema,
 )
 
 logger = get_logger("api.auth")
 
 router = APIRouter(prefix="/auth", tags=["Autenticación & Perfil"])
 subscriptions_router = APIRouter(prefix="/subscriptions", tags=["Suscripciones"])
+
+_OTP_PURPOSE_VERIFY_EMAIL = "verify_email"
+_OTP_PURPOSE_RESET_PASSWORD = "reset_password"
+_OTP_MAX_ATTEMPTS = 5
+_OTP_RESEND_COOLDOWN_SECONDS = 60
+_FORGOT_PASSWORD_GENERIC_MESSAGE = (
+    "Si el correo está registrado, te enviamos un código de 6 dígitos."
+)
+
+
+def _to_naive_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _otp_expire_minutes() -> int:
+    return max(1, int(settings.OTP_EXPIRE_MINUTES or 10))
+
+
+async def _get_latest_otp(
+    session: AsyncSession,
+    email: str,
+    purpose: str,
+    *,
+    unused_only: bool = False,
+) -> Optional[EmailOtp]:
+    stmt = (
+        select(EmailOtp)
+        .where(EmailOtp.email == email, EmailOtp.purpose == purpose)
+        .order_by(EmailOtp.created_at.desc(), EmailOtp.id.desc())
+        .limit(1)
+    )
+    if unused_only:
+        stmt = stmt.where(EmailOtp.used_at.is_(None))
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def _create_fresh_otp(
+    session: AsyncSession,
+    email: str,
+    purpose: str,
+    now: datetime,
+) -> Tuple[EmailOtp, str]:
+    await session.execute(
+        update(EmailOtp)
+        .where(
+            EmailOtp.email == email,
+            EmailOtp.purpose == purpose,
+            EmailOtp.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
+    code = generate_otp_code()
+    otp = EmailOtp(
+        id=str(uuid.uuid4()),
+        email=email,
+        purpose=purpose,
+        code_hash=hash_otp_code(code),
+        attempts=0,
+        expires_at=now + timedelta(minutes=_otp_expire_minutes()),
+        used_at=None,
+        created_at=now,
+    )
+    session.add(otp)
+    return otp, code
+
+
+async def _verify_user_otp(
+    session: AsyncSession,
+    *,
+    email: str,
+    code: str,
+    purpose: str,
+    now: datetime,
+    load_subscription: bool = False,
+) -> Tuple[User, EmailOtp]:
+    user_stmt = select(User).where(User.email == email)
+    if load_subscription:
+        user_stmt = user_stmt.options(selectinload(User.subscription))
+    user = (await session.execute(user_stmt)).scalar_one_or_none()
+
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Código de verificación inválido o expirado.",
+        )
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="La cuenta se encuentra desactivada.",
+        )
+
+    otp = await _get_latest_otp(session, email, purpose, unused_only=True)
+    if otp is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No hay un código activo para esta cuenta. Solicita uno nuevo.",
+        )
+
+    if _to_naive_utc(otp.expires_at) <= now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El código de verificación ha expirado. Solicita uno nuevo.",
+        )
+
+    if (otp.attempts or 0) >= _OTP_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Superaste el límite de intentos permitidos. Solicita un nuevo código.",
+        )
+
+    if not verify_otp_code(code, otp.code_hash):
+        otp.attempts = (otp.attempts or 0) + 1
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El código de verificación es incorrecto.",
+        )
+
+    return user, otp
 
 
 def _clean_plain_text(value: str, max_length: int) -> str:
@@ -109,6 +243,7 @@ def _serialize_user(user: User, sub: Optional[Subscription] = None) -> UserProfi
         avatar_url=user.avatar_url,
         preferred_categories=_parse_preferred_categories(user.preferred_categories_json),
         is_active=bool(user.is_active),
+        email_verified=bool(getattr(user, "email_verified", True)),
         created_at=user.created_at.isoformat() if user.created_at else None,
         plan=sub_state["plan"],
         subscription_status=sub_state["subscription_status"],
@@ -119,9 +254,68 @@ def _serialize_user(user: User, sub: Optional[Subscription] = None) -> UserProfi
     )
 
 
+def _cooldown_remaining_seconds(latest_otp: Optional[EmailOtp], now: datetime) -> int:
+    if latest_otp is None or latest_otp.created_at is None:
+        return 0
+    elapsed = (now - _to_naive_utc(latest_otp.created_at)).total_seconds()
+    if elapsed < _OTP_RESEND_COOLDOWN_SECONDS:
+        return max(1, int(_OTP_RESEND_COOLDOWN_SECONDS - elapsed))
+    return 0
+
+
+async def _deliver_otp_or_503(
+    session: AsyncSession,
+    *,
+    otp: EmailOtp,
+    to_email: str,
+    code: str,
+    purpose: str,
+    full_name: Optional[str],
+) -> None:
+    sent = await send_otp_email(
+        to_email=to_email,
+        code=code,
+        purpose=purpose,
+        full_name=full_name,
+    )
+    if not sent:
+        await session.delete(otp)
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No pudimos enviar el código de verificación en este momento. Intenta nuevamente.",
+        )
+
+
+def _build_free_subscription(user_id: str, now: datetime) -> Subscription:
+    return Subscription(
+        id=str(uuid.uuid4()),
+        user_id=user_id,
+        plan="free",
+        status="active",
+        provider="none",
+        expires_at=None,
+        auto_renew=False,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _ensure_free_subscription(
+    session: AsyncSession,
+    user: User,
+    now: datetime,
+) -> Subscription:
+    if user.subscription is not None:
+        return user.subscription
+    subscription = _build_free_subscription(user.id, now)
+    session.add(subscription)
+    return subscription
+
+
 @router.post(
     "/register",
-    response_model=AuthTokenResponseSchema,
+    response_model=RegisterResponseSchema,
     status_code=status.HTTP_201_CREATED,
     summary="Registrar nueva cuenta con correo y contraseña",
 )
@@ -136,17 +330,51 @@ async def register_user(
             detail="El nombre completo es inválido.",
         )
 
-    existing_res = await session.execute(
-        select(User.id).where(User.email == payload.email)
-    )
-    if existing_res.scalar_one_or_none() is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Ya existe una cuenta registrada con este correo electrónico.",
+    existing_user = (
+        await session.execute(
+            select(User)
+            .options(selectinload(User.subscription))
+            .where(User.email == payload.email)
         )
+    ).scalar_one_or_none()
 
+    brevo_enabled = is_brevo_configured()
     prefs = _clean_preferred_categories(payload.preferred_categories)
     now = utc_now_naive()
+
+    if existing_user is not None:
+        if existing_user.email_verified or not existing_user.is_active or not brevo_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Ya existe una cuenta registrada con este correo electrónico.",
+            )
+
+        existing_user.full_name = clean_full_name
+        existing_user.password_hash = hash_password(payload.password)
+        existing_user.preferred_categories_json = json.dumps(prefs, ensure_ascii=False)
+        existing_user.updated_at = now
+        subscription = _ensure_free_subscription(session, existing_user, now)
+        otp, code = await _create_fresh_otp(
+            session, existing_user.email, _OTP_PURPOSE_VERIFY_EMAIL, now
+        )
+        await session.commit()
+        await _deliver_otp_or_503(
+            session,
+            otp=otp,
+            to_email=existing_user.email,
+            code=code,
+            purpose=_OTP_PURPOSE_VERIFY_EMAIL,
+            full_name=existing_user.full_name,
+        )
+        return RegisterResponseSchema(
+            requires_email_verification=True,
+            email=existing_user.email,
+            message="Te enviamos un código de 6 dígitos a tu correo.",
+            access_token=None,
+            token_type="bearer",
+            user=_serialize_user(existing_user, sub=subscription),
+        )
+
     user = User(
         id=str(uuid.uuid4()),
         email=payload.email,
@@ -154,22 +382,21 @@ async def register_user(
         password_hash=hash_password(payload.password),
         preferred_categories_json=json.dumps(prefs, ensure_ascii=False),
         is_active=True,
+        email_verified=not brevo_enabled,
         created_at=now,
         updated_at=now,
     )
-    subscription = Subscription(
-        id=str(uuid.uuid4()),
-        user_id=user.id,
-        plan="free",
-        status="active",
-        provider="none",
-        expires_at=None,
-        auto_renew=False,
-        created_at=now,
-        updated_at=now,
-    )
+    subscription = _build_free_subscription(user.id, now)
     session.add(user)
     session.add(subscription)
+
+    otp: Optional[EmailOtp] = None
+    code: Optional[str] = None
+    if brevo_enabled:
+        otp, code = await _create_fresh_otp(
+            session, user.email, _OTP_PURPOSE_VERIFY_EMAIL, now
+        )
+
     try:
         await session.commit()
     except IntegrityError:
@@ -179,11 +406,115 @@ async def register_user(
             detail="Ya existe una cuenta registrada con este correo electrónico.",
         )
 
+    if brevo_enabled and otp is not None and code is not None:
+        await _deliver_otp_or_503(
+            session,
+            otp=otp,
+            to_email=user.email,
+            code=code,
+            purpose=_OTP_PURPOSE_VERIFY_EMAIL,
+            full_name=user.full_name,
+        )
+        return RegisterResponseSchema(
+            requires_email_verification=True,
+            email=user.email,
+            message="Te enviamos un código de 6 dígitos a tu correo.",
+            access_token=None,
+            token_type="bearer",
+            user=_serialize_user(user, sub=subscription),
+        )
+
+    token = create_access_token(user_id=user.id, email=user.email)
+    return RegisterResponseSchema(
+        access_token=token,
+        token_type="bearer",
+        user=_serialize_user(user, sub=subscription),
+        requires_email_verification=False,
+        email=user.email,
+        message=None,
+    )
+
+
+@router.post(
+    "/verify-email",
+    response_model=AuthTokenResponseSchema,
+    summary="Verificar correo electrónico con código OTP de 6 dígitos",
+)
+async def verify_email_otp(
+    payload: VerifyEmailRequestSchema,
+    session: AsyncSession = Depends(get_write_db),
+):
+    now = utc_now_naive()
+    user, otp = await _verify_user_otp(
+        session,
+        email=payload.email,
+        code=payload.code,
+        purpose=_OTP_PURPOSE_VERIFY_EMAIL,
+        now=now,
+        load_subscription=True,
+    )
+    otp.used_at = now
+    user.email_verified = True
+    user.updated_at = now
+    await session.commit()
+
     token = create_access_token(user_id=user.id, email=user.email)
     return AuthTokenResponseSchema(
         access_token=token,
         token_type="bearer",
-        user=_serialize_user(user, sub=subscription),
+        user=_serialize_user(user),
+    )
+
+
+@router.post(
+    "/resend-verification",
+    response_model=MessageResponseSchema,
+    summary="Reenviar código OTP de verificación de correo (cooldown 60s)",
+)
+async def resend_verification_otp(
+    payload: ResendVerificationRequestSchema,
+    session: AsyncSession = Depends(get_write_db),
+):
+    user = (
+        await session.execute(select(User).where(User.email == payload.email))
+    ).scalar_one_or_none()
+
+    if user is None or not user.is_active:
+        return MessageResponseSchema(
+            message="Si la cuenta existe y está pendiente de verificación, enviamos un nuevo código."
+        )
+
+    if user.email_verified:
+        return MessageResponseSchema(
+            message="Tu correo electrónico ya está verificado. Puedes iniciar sesión."
+        )
+
+    now = utc_now_naive()
+    latest = await _get_latest_otp(
+        session, user.email, _OTP_PURPOSE_VERIFY_EMAIL, unused_only=False
+    )
+    retry_after = _cooldown_remaining_seconds(latest, now)
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Espera {retry_after} segundos antes de solicitar un nuevo código.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    otp, code = await _create_fresh_otp(
+        session, user.email, _OTP_PURPOSE_VERIFY_EMAIL, now
+    )
+    await session.commit()
+    await _deliver_otp_or_503(
+        session,
+        otp=otp,
+        to_email=user.email,
+        code=code,
+        purpose=_OTP_PURPOSE_VERIFY_EMAIL,
+        full_name=user.full_name,
+    )
+    return MessageResponseSchema(
+        message="Te enviamos un nuevo código de 6 dígitos a tu correo."
     )
 
 
@@ -213,12 +544,103 @@ async def login_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="La cuenta se encuentra desactivada.",
         )
+    if not user.email_verified:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={
+                "detail": "Debes verificar tu correo antes de iniciar sesión.",
+                "requires_email_verification": True,
+                "email": user.email,
+            },
+        )
 
     token = create_access_token(user_id=user.id, email=user.email)
     return AuthTokenResponseSchema(
         access_token=token,
         token_type="bearer",
         user=_serialize_user(user),
+    )
+
+
+@router.post(
+    "/forgot-password",
+    response_model=MessageResponseSchema,
+    summary="Solicitar código OTP de 6 dígitos para recuperar contraseña",
+)
+async def forgot_password(
+    payload: ForgotPasswordRequestSchema,
+    session: AsyncSession = Depends(get_write_db),
+):
+    user = (
+        await session.execute(select(User).where(User.email == payload.email))
+    ).scalar_one_or_none()
+
+    if user is not None and user.is_active:
+        now = utc_now_naive()
+        latest = await _get_latest_otp(
+            session, user.email, _OTP_PURPOSE_RESET_PASSWORD, unused_only=False
+        )
+        if _cooldown_remaining_seconds(latest, now) == 0:
+            otp, code = await _create_fresh_otp(
+                session, user.email, _OTP_PURPOSE_RESET_PASSWORD, now
+            )
+            await session.commit()
+            sent = await send_otp_email(
+                to_email=user.email,
+                code=code,
+                purpose=_OTP_PURPOSE_RESET_PASSWORD,
+                full_name=user.full_name,
+            )
+            if not sent:
+                await session.delete(otp)
+                await session.commit()
+
+    return MessageResponseSchema(message=_FORGOT_PASSWORD_GENERIC_MESSAGE)
+
+
+@router.post(
+    "/reset-password",
+    response_model=MessageResponseSchema,
+    summary="Restablecer contraseña validando código OTP de 6 dígitos",
+)
+async def reset_password(
+    payload: ResetPasswordRequestSchema,
+    session: AsyncSession = Depends(get_write_db),
+):
+    if len(payload.new_password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="La nueva contraseña debe tener al menos 8 caracteres.",
+        )
+
+    now = utc_now_naive()
+    user, otp = await _verify_user_otp(
+        session,
+        email=payload.email,
+        code=payload.code,
+        purpose=_OTP_PURPOSE_RESET_PASSWORD,
+        now=now,
+        load_subscription=False,
+    )
+
+    user.password_hash = hash_password(payload.new_password)
+    user.email_verified = True
+    user.updated_at = now
+    otp.used_at = now
+
+    await session.execute(
+        update(EmailOtp)
+        .where(
+            EmailOtp.email == user.email,
+            EmailOtp.purpose == _OTP_PURPOSE_VERIFY_EMAIL,
+            EmailOtp.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
+    await session.commit()
+
+    return MessageResponseSchema(
+        message="Tu contraseña ha sido restablecida correctamente. Ya puedes iniciar sesión."
     )
 
 
@@ -268,22 +690,10 @@ async def google_sign_in(
         if payload.preferred_categories is not None and not _parse_preferred_categories(user.preferred_categories_json):
             prefs = _clean_preferred_categories(payload.preferred_categories)
             user.preferred_categories_json = json.dumps(prefs, ensure_ascii=False)
+        user.email_verified = True
         user.updated_at = now
 
-        subscription = user.subscription
-        if subscription is None:
-            subscription = Subscription(
-                id=str(uuid.uuid4()),
-                user_id=user.id,
-                plan="free",
-                status="active",
-                provider="none",
-                expires_at=None,
-                auto_renew=False,
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(subscription)
+        subscription = _ensure_free_subscription(session, user, now)
     else:
         prefs = _clean_preferred_categories(payload.preferred_categories)
         clean_name = _clean_plain_text(google_info["full_name"], max_length=150) or "Usuario FinPrice"
@@ -296,6 +706,7 @@ async def google_sign_in(
             avatar_url=google_info.get("avatar_url"),
             preferred_categories_json=json.dumps(prefs, ensure_ascii=False),
             is_active=True,
+            email_verified=True,
             created_at=now,
             updated_at=now,
         )
@@ -400,6 +811,9 @@ async def delete_my_account(
     )
     # Limpieza explícita compatible tanto con PostgreSQL ON DELETE CASCADE como SQLite
     await session.execute(
+        delete(EmailOtp).where(EmailOtp.email == current_user.email)
+    )
+    await session.execute(
         delete(PaymentTransaction).where(PaymentTransaction.user_id == user_id)
     )
     await session.execute(
@@ -438,17 +852,7 @@ async def cancel_subscription(
     now = utc_now_naive()
     sub = current_user.subscription
     if sub is None:
-        sub = Subscription(
-            id=str(uuid.uuid4()),
-            user_id=current_user.id,
-            plan="free",
-            status="active",
-            provider="none",
-            expires_at=None,
-            auto_renew=False,
-            created_at=now,
-            updated_at=now,
-        )
+        sub = _build_free_subscription(current_user.id, now)
         session.add(sub)
         await session.flush()
 
