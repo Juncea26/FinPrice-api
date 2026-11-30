@@ -11,6 +11,7 @@ de relacionados/upsell) y extrayendo en un documento estructurado (ParsedPageNod
 - Tablas HTML de especificaciones (#product-attribute-specs-table, .additional-attributes)
 - Resumen Markdown destilado (distilled_markdown) para extracción determinista o LLM/ScrapeGraphAI.
 """
+import asyncio
 import gc
 import json
 import re
@@ -343,11 +344,16 @@ class ParseNode(BaseGraphNode):
         parsed_list: List[ParsedPageNodeData] = []
         for doc in state.fetched_documents:
             try:
-                parsed_node = self.parse_single_document(doc, broad_model_query=broad_q)
+                parsed_node = await asyncio.to_thread(
+                    self.parse_single_document,
+                    doc,
+                    broad_model_query=broad_q,
+                )
                 parsed_list.append(parsed_node)
             except Exception as e:
                 logger.debug(f"[ParseNode] Error parseando {doc.url}: {e}")
                 state.errors.append(f"ParseNode error ({doc.url}): {e}")
+            await asyncio.sleep(0.01)
 
         state.parsed_nodes = parsed_list
         state.execution_trace.append(

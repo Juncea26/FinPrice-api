@@ -4,7 +4,7 @@ Incluye diagnóstico de salud en tiempo real en GET /api/v1/health.
 """
 import time
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +22,7 @@ from app.core.database import (
     POOL_SIZE,
     get_read_db,
     get_write_db,
+    open_read_db_session,
     run_with_short_session,
 )
 from app.core.security import (
@@ -227,19 +228,25 @@ async def trigger_daily_cron_update():
     summary="Lista de productos que han bajado de precio para notificaciones de favoritos",
 )
 async def get_price_drops_notifications(
+    request: Request,
     product_ids: Optional[str] = Query(
         None,
         max_length=500,
         description="Lista opcional de product_id separados por coma (ej. favoritos del usuario)",
     ),
-    session: AsyncSession = Depends(get_read_db),
 ):
     """
     Devuelve la lista de productos que han bajado de precio respecto a su precio anterior o regular,
     indicando product_id, product_title, old_price, new_price, drop_amount, store_name, product_url,
     image_url y timestamp.
     """
-    return await catalog_service.get_price_drop_notifications(
-        session=session,
-        product_ids=product_ids,
-    )
+    if catalog_service.has_fresh_base_products_cache():
+        return await catalog_service.get_price_drop_notifications(
+            session=None,
+            product_ids=product_ids,
+        )
+    async with open_read_db_session(request) as session:
+        return await catalog_service.get_price_drop_notifications(
+            session=session,
+            product_ids=product_ids,
+        )

@@ -9,6 +9,7 @@ Reutiliza:
 - `parsers/*.py` y `validators.py` (extracción de precios vigentes y filtro estricto 1P)
 - `category_registry.py` (registro declarativo de categorías y paginación)
 """
+import asyncio
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -1378,13 +1379,15 @@ async def crawl_categories(
                     break
 
                 st.pages_fetched += 1
-                parsed = parse_category_listing_page(
+                parsed = await asyncio.to_thread(
+                    parse_category_listing_page,
                     store=source.store,
                     html_or_json=raw_payload,
                     page_url=page_url,
                     category_spec=spec,
                     is_broad_category=source.is_broad_category,
                 )
+                await asyncio.sleep(0.05)
 
                 st.raw_cards_seen += parsed.raw_cards_seen
                 st.discarded_marketplace += parsed.discarded_marketplace
@@ -1416,6 +1419,7 @@ async def crawl_categories(
                 )
                 st.inserted += ins
                 st.updated += upd
+            await asyncio.sleep(0.05)
         except Exception as src_exc:
             logger.error(
                 f"[CRAWL_SOURCE_ERROR] Error imprevisto procesando {source.store}/{source.category}: {src_exc}. "

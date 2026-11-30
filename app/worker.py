@@ -222,6 +222,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Número máximo de páginas a barrer por tienda y categoría en --discover-categories (default: 2).",
     )
     parser.add_argument(
+        "--discover-missing-stores",
+        action="store_true",
+        help=(
+            "Activa explícitamente el descubrimiento/búsqueda en cascada de tiendas faltantes "
+            "para los 25 productos semilla durante el barrido (--once o daemon)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Ejecuta --discover-categories / --promote-catalog / --sync-categories-and-promote en modo lectura sin escribir en Neon/DB.",
@@ -242,10 +250,14 @@ async def bootstrap_worker_db() -> int:
     return synced_count
 
 
-async def run_single_sweep(only_stores: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+async def run_single_sweep(
+    only_stores: Optional[Sequence[str]] = None,
+    discover_missing_stores: bool = False,
+) -> Dict[str, Any]:
     """Ejecuta un barrido de recolección y actualización programada contra Neon PostgreSQL sin mantener sesiones abiertas durante red."""
     return await orchestrator.run_scheduled_price_update(
         only_stores=only_stores,
+        discover_missing_stores=discover_missing_stores,
     )
 
 
@@ -604,6 +616,7 @@ async def run_worker_async(
     only_categories: Optional[List[str]] = None,
     max_pages: int = 2,
     dry_run: bool = False,
+    discover_missing_stores: bool = False,
 ) -> int:
     """Ciclo principal asíncrono del worker independiente (`--check-proxy`, `--audit`, `--discover-categories`, `--promote-catalog`, `--sync-categories-and-promote`, `--once` o daemon)."""
     target_stores = only_stores if only_stores is not None else list(ALL_8_PERU_STORES)
@@ -667,9 +680,13 @@ async def run_worker_async(
 
         if once:
             logger.info(
-                f"Worker iniciado en modo --once (tiendas={','.join(target_stores)})."
+                f"Worker iniciado en modo --once (tiendas={','.join(target_stores)} | "
+                f"discover_missing_stores={discover_missing_stores})."
             )
-            result = await run_single_sweep(only_stores=only_stores)
+            result = await run_single_sweep(
+                only_stores=only_stores,
+                discover_missing_stores=discover_missing_stores,
+            )
             logger.info(
                 f"Worker --once completado exitosamente: {result}"
             )
@@ -686,6 +703,7 @@ async def run_worker_async(
             logger.info("Worker Catch-Up on Wakeup: ejecutando corte programado pendiente...")
             await orchestrator.run_scheduled_price_update(
                 only_stores=only_stores,
+                discover_missing_stores=discover_missing_stores,
             )
 
         while not stop_event.is_set():
@@ -708,7 +726,10 @@ async def run_worker_async(
                     f"¡Ventana programada alcanzada ({window_label} America/Lima)! "
                     "Ejecutando actualización de precios desde worker..."
                 )
-                await run_single_sweep(only_stores=only_stores)
+                await run_single_sweep(
+                    only_stores=only_stores,
+                    discover_missing_stores=discover_missing_stores,
+                )
 
                 if await _wait_interruptible(stop_event, 65.0):
                     break
@@ -743,6 +764,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             only_categories=args.categories,
             max_pages=int(args.max_pages),
             dry_run=bool(args.dry_run),
+            discover_missing_stores=bool(args.discover_missing_stores),
         )
     )
 

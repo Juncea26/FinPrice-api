@@ -412,13 +412,14 @@ class CollectorOrchestrator:
                 return None
 
             if is_search:
-                data = parser(html, target_url, canonical_title=canonical_title)
+                data = await asyncio.to_thread(parser, html, target_url, canonical_title=canonical_title)
                 # Si la grilla de búsqueda no tiene todos los atributos en el título de la tarjeta
                 # (ej. Efe, Curacao, Hiraoka, Falabella o Tottus), inspeccionar las fichas de los primeros 5 candidatos
                 if not data and canonical_title:
                     queries = build_search_queries(canonical_title, tech_specs)
                     broad_q = queries[-1] if queries else canonical_title
-                    candidate_links = extract_search_candidate_links(
+                    candidate_links = await asyncio.to_thread(
+                        extract_search_candidate_links,
                         html=html,
                         search_url=target_url,
                         broad_model_query=broad_q,
@@ -429,7 +430,8 @@ class CollectorOrchestrator:
                         cand_html = await fetch_page(clean_cand_link or cand_link)
                         if not cand_html:
                             continue
-                        cand_data = parser(
+                        cand_data = await asyncio.to_thread(
+                            parser,
                             cand_html,
                             clean_cand_link or cand_link,
                             canonical_title=canonical_title,
@@ -439,13 +441,14 @@ class CollectorOrchestrator:
                                 "title": canonical_title,
                                 "tech_specs": tech_specs or {},
                             }
-                            if match_product_universal(effective_target, cand_data):
+                            if await asyncio.to_thread(match_product_universal, effective_target, cand_data):
                                 data = cand_data
                                 break
+                        await asyncio.sleep(0.01)
             elif store_id in {"falabella", "tottus"} and canonical_title:
-                data = parser(html, target_url, canonical_title=canonical_title)
+                data = await asyncio.to_thread(parser, html, target_url, canonical_title=canonical_title)
             else:
-                data = parser(html, target_url)
+                data = await asyncio.to_thread(parser, html, target_url)
 
             if not data or not data.get("price") or data["price"] <= 0:
                 _, clean_t_url = canonicalize_store_url(target_url)
@@ -477,9 +480,10 @@ class CollectorOrchestrator:
                     "title": canonical_title,
                     "tech_specs": tech_specs or {},
                 }
-                if not match_product_universal(effective_target, data):
+                if not await asyncio.to_thread(match_product_universal, effective_target, data):
                     return None
-                if not validate_product_identity(
+                if not await asyncio.to_thread(
+                    validate_product_identity,
                     canonical_title=canonical_title,
                     scraped_title=scraped_title,
                     scraped_url=data["offer_url"],
@@ -491,7 +495,8 @@ class CollectorOrchestrator:
                     return None
 
             if fingerprint is not None:
-                if not matches_fingerprint(
+                if not await asyncio.to_thread(
+                    matches_fingerprint,
                     fingerprint=fingerprint,
                     candidate_title=scraped_title,
                     candidate_specs=data.get("tech_specs") or tech_specs,
@@ -980,7 +985,7 @@ class CollectorOrchestrator:
                 cb.record_success()
 
             is_real_live_network = (fetch_page is default_fetch_page)
-            enable_discovery = discover_missing_stores or is_real_live_network
+            enable_discovery = bool(discover_missing_stores)
             if allowed_stores_set is not None:
                 logger.info(
                     f"Iniciando recolección REAL en vivo (discover_missing_stores={enable_discovery}, "
@@ -1051,6 +1056,7 @@ class CollectorOrchestrator:
 
             # Fase 2: Scraping HTTP SIN sesión de BD abierta + persistencia por producto en sesión corta con reintento.
             for item in catalog_items:
+                await asyncio.sleep(0.05)
                 prod_id = item.get("id", "unknown")
                 try:
                     canonical_title = strip_color_tokens(item["title"])
@@ -1168,12 +1174,18 @@ class CollectorOrchestrator:
                             if s_id in verified_store_ids:
                                 continue
                             docs_s = fetched_docs_by_store.get(s_id, [])
-                            if docs_s and any(
-                                self._is_explicit_out_of_stock_document(s_id, d.content)
-                                for d in docs_s
-                            ):
-                                fallback_search_stores.append(s_id)
-                            elif s_id in store_urls:
+                            if docs_s:
+                                has_oos_doc = False
+                                for d in docs_s:
+                                    if await asyncio.to_thread(
+                                        self._is_explicit_out_of_stock_document, s_id, d.content
+                                    ):
+                                        has_oos_doc = True
+                                        break
+                                if has_oos_doc:
+                                    fallback_search_stores.append(s_id)
+                                    continue
+                            if s_id in store_urls:
                                 _, clean_su = canonicalize_store_url(store_urls[s_id])
                                 st_val = LAST_FETCH_STATUS.get(store_urls[s_id]) or LAST_FETCH_STATUS.get(clean_su or "")
                                 if st_val == "not_found":
@@ -1267,10 +1279,14 @@ class CollectorOrchestrator:
                             continue
 
                         # 2. HTTP 200 OK recibido: distinguir entre agotado explícito, producto intruso o WAF/challenge 200
-                        is_explicit_oos = any(e.in_stock is False for e in ext_s) or any(
-                            self._is_explicit_out_of_stock_document(s_id, d.content)
-                            for d in docs_s
-                        )
+                        is_explicit_oos = any(e.in_stock is False for e in ext_s)
+                        if not is_explicit_oos:
+                            for d in docs_s:
+                                if await asyncio.to_thread(
+                                    self._is_explicit_out_of_stock_document, s_id, d.content
+                                ):
+                                    is_explicit_oos = True
+                                    break
                         if is_explicit_oos:
                             logger.info(
                                 f"[SIN_STOCK_200] '{prev_store_name}' respondió 200 OK agotado para '{prod_id}' ({prev_url}). "
@@ -1282,23 +1298,28 @@ class CollectorOrchestrator:
                             continue
 
                         # Si se extrajo un producto distinto (falló Candado 1 o Candado 3) o H1 válido no coincide, limpiar intruso
-                        has_wrong_product = bool(ext_s) or any(
-                            bool(pn.h1_title)
-                            and not any(
-                                waf_kw in pn.h1_title.lower()
-                                for waf_kw in ("access denied", "just a moment", "forbidden", "robot", "attention required")
-                            )
-                            and not validate_product_identity(
-                                canonical_title=canonical_title,
-                                scraped_title=pn.h1_title,
-                                scraped_url=prev_url,
-                                store_id=s_id,
-                                tech_specs=pn.tech_specs or tech_specs,
-                                description=pn.description,
-                                specs_text=getattr(pn, "specs_text", None) or None,
-                            )
-                            for pn in parsed_s
-                        )
+                        has_wrong_product = bool(ext_s)
+                        if not has_wrong_product:
+                            for pn in parsed_s:
+                                if (
+                                    bool(pn.h1_title)
+                                    and not any(
+                                        waf_kw in pn.h1_title.lower()
+                                        for waf_kw in ("access denied", "just a moment", "forbidden", "robot", "attention required")
+                                    )
+                                    and not await asyncio.to_thread(
+                                        validate_product_identity,
+                                        canonical_title=canonical_title,
+                                        scraped_title=pn.h1_title,
+                                        scraped_url=prev_url,
+                                        store_id=s_id,
+                                        tech_specs=pn.tech_specs or tech_specs,
+                                        description=pn.description,
+                                        specs_text=getattr(pn, "specs_text", None) or None,
+                                    )
+                                ):
+                                    has_wrong_product = True
+                                    break
                         if has_wrong_product:
                             logger.warning(
                                 f"[IDENTITY_CLEANUP] Eliminando oferta no coincidente de '{prev_store_name}' en '{prod_id}' ({prev_url})."
@@ -1523,7 +1544,7 @@ class CollectorOrchestrator:
 
                     del verified_offers
                     del active_offers
-                    gc.collect()
+                    await asyncio.to_thread(gc.collect)
                 except Exception as prod_exc:
                     failed_products_count += 1
                     logger.error(
@@ -1727,6 +1748,7 @@ class CollectorOrchestrator:
         session: Optional[AsyncSession] = None,
         on_cache_invalidate: Optional[Callable[[], None]] = None,
         only_stores: Optional[Sequence[str]] = None,
+        discover_missing_stores: bool = False,
     ) -> Dict[str, Any]:
         """
         Rutina programada ejecutada 4 veces al día (00:59, 06:59, 12:59 y 18:59 America/Lima)
@@ -1737,11 +1759,15 @@ class CollectorOrchestrator:
            de ese producto y recalcula best_price solo entre las tiendas con stock activo.
         3. Hace UPSERT sobre la única fila de hoy en price_history guardando el mínimo intradía.
         """
-        logger.info("Iniciando actualización programada de precios (ventanas 00:59, 06:59, 12:59, 18:59 America/Lima)...")
+        logger.info(
+            "Iniciando actualización programada de precios "
+            f"(ventanas 00:59, 06:59, 12:59, 18:59 America/Lima | discover_missing_stores={discover_missing_stores})..."
+        )
         result = await self.sync_all_catalog_products(
             session=session,
             on_cache_invalidate=on_cache_invalidate,
             only_stores=only_stores,
+            discover_missing_stores=discover_missing_stores,
         )
 
         if settings.ENABLE_AUTO_CATEGORY_DISCOVERY:
@@ -1749,12 +1775,14 @@ class CollectorOrchestrator:
                 from app.collectors.catalog_promoter import promote_store_listings
                 from app.collectors.category_crawler import crawl_categories
 
+                await asyncio.sleep(0.05)
                 crawl_res = await crawl_categories(
                     stores=only_stores,
                     max_pages=max(1, int(settings.AUTO_CATEGORY_MAX_PAGES)),
                     dry_run=False,
                     session=session,
                 )
+                await asyncio.sleep(0.05)
                 promo_res = await promote_store_listings(
                     session=session,
                     dry_run=False,
@@ -1800,7 +1828,8 @@ class CollectorOrchestrator:
         except Exception as exc:
             logger.warning(f"No se pudo invalidar/pre-calentar caché de catálogo al cierre del corte: {exc}")
 
-        gc.collect()
+        await asyncio.sleep(0.05)
+        await asyncio.to_thread(gc.collect)
         logger.info(f"Actualización programada completada exitosamente: {result}")
         return result
 
@@ -1809,12 +1838,14 @@ class CollectorOrchestrator:
         session: Optional[AsyncSession] = None,
         on_cache_invalidate: Optional[Callable[[], None]] = None,
         only_stores: Optional[Sequence[str]] = None,
+        discover_missing_stores: bool = False,
     ) -> Dict[str, Any]:
         """Alias compatible que delega a run_scheduled_price_update."""
         return await self.run_scheduled_price_update(
             session=session,
             on_cache_invalidate=on_cache_invalidate,
             only_stores=only_stores,
+            discover_missing_stores=discover_missing_stores,
         )
 
 

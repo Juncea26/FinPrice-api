@@ -29,6 +29,7 @@ from app.core.database import (
     get_read_db,
     init_db,
     is_test,
+    open_read_db_session,
 )
 from app.core.logging import get_logger
 from app.core.security import (
@@ -107,6 +108,7 @@ async def daily_scheduler_loop():
             )
             await orchestrator.run_scheduled_price_update(
                 on_cache_invalidate=catalog_service.invalidate_cache,
+                discover_missing_stores=False,
             )
             await catalog_service.prewarm_default_products_cache()
             # Pausa de seguridad para no disparar dos veces en el mismo minuto
@@ -167,6 +169,7 @@ async def lifespan(app: FastAPI):
         logger.info("Catch-Up on Wakeup: registrando corte programado pendiente para today_peru...")
         await orchestrator.run_scheduled_price_update(
             on_cache_invalidate=catalog_service.invalidate_cache,
+            discover_missing_stores=False,
         )
 
     logger.info(
@@ -303,11 +306,14 @@ def root():
     dependencies=[Depends(check_read_rate_limit)],
 )
 async def legacy_get_products(
+    request: Request,
     search: Optional[str] = Query(None, max_length=80),
-    session: AsyncSession = Depends(get_read_db),
 ):
     clean_search = sanitize_input_text(search, max_length=80)
-    return await catalog_service.get_legacy_products(session=session, search=clean_search)
+    if catalog_service.has_fresh_base_products_cache():
+        return await catalog_service.get_legacy_products(session=None, search=clean_search)
+    async with open_read_db_session(request) as session:
+        return await catalog_service.get_legacy_products(session=session, search=clean_search)
 
 
 if __name__ == "__main__":

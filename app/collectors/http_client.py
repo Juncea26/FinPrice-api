@@ -5,10 +5,11 @@ respaldo secundario con `httpx`, headers de navegador real y control de concurre
 Reutiliza sesiones compartidas por event loop para mantener la RAM bajo control (< 300 MB).
 """
 import asyncio
+import inspect
 import random
 import re
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -76,6 +77,9 @@ USER_AGENTS = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 ]
+
+# Timeout mínimo obligatorio cuando la petición pasa por un proxy residencial/peruano
+PROXY_MIN_TIMEOUT_SECONDS: float = 15.0
 
 # Tiendas donde curl_cffi con TLS/JA3 de Chrome es el transporte principal
 _CURL_PRIMARY_STORES = {"ripley", "efe", "curacao"}
@@ -269,12 +273,23 @@ def _normalize_httpx_proxy_url(proxy_url: str) -> str:
     return raw
 
 
+def resolve_effective_timeouts(proxy_url: Optional[str]) -> Tuple[float, float]:
+    """Retorna (connect_timeout, read_timeout); exige >= 15s cuando hay proxy activo."""
+    base_connect = float(settings.COLLECTOR_TIMEOUT_CONNECT)
+    base_read = float(settings.COLLECTOR_TIMEOUT_READ)
+    if proxy_url:
+        min_timeout = max(PROXY_MIN_TIMEOUT_SECONDS, base_read, base_connect)
+        return (min_timeout, min_timeout)
+    return (base_connect, base_read)
+
+
 def _build_httpx_client(http2: bool, proxy: Optional[str] = None) -> httpx.AsyncClient:
     limits = httpx.Limits(max_keepalive_connections=5, max_connections=10)
+    connect_t, read_t = resolve_effective_timeouts(proxy)
     timeout = httpx.Timeout(
-        timeout=15.0,
-        connect=settings.COLLECTOR_TIMEOUT_CONNECT,
-        read=settings.COLLECTOR_TIMEOUT_READ,
+        timeout=max(15.0, read_t),
+        connect=connect_t,
+        read=read_t,
     )
     kwargs: Dict[str, Any] = {
         "timeout": timeout,
@@ -389,6 +404,23 @@ def _next_profile_index() -> int:
     return idx
 
 
+async def _invoke_http_get(get_fn: Callable[..., Any], url: str, **kwargs: Any) -> Any:
+    """Ejecuta un GET HTTP sin bloquear el event loop (descarga síncrona -> asyncio.to_thread)."""
+    if inspect.iscoroutinefunction(get_fn):
+        return await get_fn(url, **kwargs)
+    result = await asyncio.to_thread(get_fn, url, **kwargs)
+    if inspect.isawaitable(result):
+        return await result
+    return result
+
+
+async def _extract_response_text(response: Any, status_code: int) -> Optional[str]:
+    """Decodifica response.text fuera del event loop para no congelar FastAPI con HTMLs grandes."""
+    if status_code not in {200, 206}:
+        return None
+    return await asyncio.to_thread(lambda: response.text)
+
+
 async def _request_via_curl_cffi(
     url: str,
     profile: str,
@@ -401,17 +433,19 @@ async def _request_via_curl_cffi(
     eff_proxy = proxy_url if proxy_url is not None else resolve_proxy_for_url(url)
     try:
         session = get_shared_curl_session()
+        connect_t, read_t = resolve_effective_timeouts(eff_proxy)
         kwargs: Dict[str, Any] = {
             "impersonate": profile,
             "headers": get_browser_headers(profile),
+            "timeout": (connect_t, read_t),
         }
         if force_http1:
             kwargs["http_version"] = CURL_HTTP_V1_1
         if eff_proxy:
             kwargs["proxy"] = eff_proxy
-        response = await session.get(url, **kwargs)
+        response = await _invoke_http_get(session.get, url, **kwargs)
         status_code = int(response.status_code)
-        text = response.text if status_code in {200, 206} else None
+        text = await _extract_response_text(response, status_code)
         del response
         return (status_code, text, None)
     except Exception as err:
@@ -453,9 +487,9 @@ async def _request_via_httpx(
             effective_client = (
                 get_shared_http1_client() if force_http1 else get_shared_client()
             )
-        response = await effective_client.get(url, headers=headers)
+        response = await _invoke_http_get(effective_client.get, url, headers=headers)
         status_code = int(response.status_code)
-        text = response.text if status_code in {200, 206} else None
+        text = await _extract_response_text(response, status_code)
         del response
         return (status_code, text, None)
     except Exception as err:

@@ -12,6 +12,7 @@ Consolida las ofertas extraídas de las 8 tiendas aplicando:
 4. Filtro Estadístico de Cordura de Precios y Anti-Outliers (0.55 <= price / median <= 1.65).
 5. Actualización de la caché persistente de URLs verificadas (register_verified_store_url).
 """
+import asyncio
 from typing import Dict, List, Set
 
 from app.core.logging import get_logger
@@ -97,8 +98,10 @@ class MergeAnswersNode(BaseGraphNode):
                 continue
             seen_offer_urls.add(dedup_key)
 
-            if not self.validate_single_offer_corpus(offer, target):
+            if not await asyncio.to_thread(self.validate_single_offer_corpus, offer, target):
                 continue
+
+            await asyncio.sleep(0.01)
 
             existing = best_by_store.get(offer.store_id)
             if existing is None or offer.price < existing.price:

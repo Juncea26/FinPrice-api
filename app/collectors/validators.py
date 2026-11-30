@@ -329,7 +329,7 @@ def validate_product_identity(
             target_specs=target_tech_specs or tech_specs,
         )
         if not is_ok:
-            logger.warning(
+            logger.debug(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                 f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
             )
@@ -373,7 +373,7 @@ def validate_product_identity(
     desc_norm = normalize_text(strip_expandable_memory_clauses(description))
 
     if not scraped_title_norm and not scraped_url_norm:
-        logger.warning(
+        logger.debug(
             f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
             f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
         )
@@ -402,7 +402,7 @@ def validate_product_identity(
         cand_specs_text=raw_specs_text or None,
         allow_missing_storage_without_specs=allow_missing_specs_on_short_title,
     ):
-        logger.warning(
+        logger.debug(
             f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
             f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
         )
@@ -421,7 +421,7 @@ def validate_product_identity(
         in_scraped = _has_whole_word(acc_kw, target_acc_check)
         in_canonical = _has_whole_word(acc_kw, canonical_norm)
         if in_scraped and not in_canonical:
-            logger.warning(
+            logger.debug(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                 f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
             )
@@ -480,7 +480,7 @@ def validate_product_identity(
                 if not found_token and token == "galaxy" and ("sm a" in scraped_url_norm or "sm s" in scraped_url_norm or "sm x" in scraped_url_norm):
                     found_token = True
         if not found_token:
-            logger.warning(
+            logger.debug(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                 f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
             )
@@ -499,7 +499,7 @@ def validate_product_identity(
     if scraped_title_norm:
         for rev_tok in STRICT_REVERSE_TIER_TOKENS:
             if _has_whole_word(rev_tok, scraped_title_norm) and not _has_whole_word(rev_tok, canonical_norm):
-                logger.warning(
+                logger.debug(
                     f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                     f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
                 )
@@ -522,7 +522,7 @@ def validate_product_identity(
                     url_has_conflicting_gen = True
                     break
         if url_has_conflicting_gen:
-            logger.warning(
+            logger.debug(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                 f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
             )
@@ -549,21 +549,21 @@ def validate_product_identity(
         }
 
         if title_storages and not (title_storages & req_stor_set):
-            logger.warning(
+            logger.debug(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                 f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
             )
             return False
 
         if url_storages and not (url_storages & req_stor_set):
-            logger.warning(
+            logger.debug(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                 f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
             )
             return False
 
         if specs_storages and not (specs_storages & req_stor_set):
-            logger.warning(
+            logger.debug(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                 f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
             )
@@ -584,7 +584,7 @@ def validate_product_identity(
             or (not scraped_title_norm and not normalized_specs_text and not desc_norm and not url_storages)
         )
         if not has_storage_match:
-            logger.warning(
+            logger.debug(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                 f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
             )
@@ -599,7 +599,7 @@ def validate_product_identity(
             or (url_rams and not (url_rams & req_ram_set))
             or (spec_rams and not (spec_rams & req_ram_set))
         ):
-            logger.warning(
+            logger.debug(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
                 f"esperado='{canonical_title}', recibido='{scraped_title}' ({scraped_url})"
             )

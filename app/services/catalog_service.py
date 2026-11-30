@@ -187,7 +187,14 @@ class CatalogService:
             sort or "",
         )
 
-    async def _get_base_products(self, session: AsyncSession) -> List[ProductSchema]:
+    def has_fresh_base_products_cache(self) -> bool:
+        """Indica si el snapshot base en RAM existe y no ha expirado su TTL."""
+        return (
+            self._cached_products is not None
+            and (time.time() - self._cache_timestamp) < _PRODUCTS_RESPONSE_CACHE_TTL_SECONDS
+        )
+
+    async def _get_base_products(self, session: Optional[AsyncSession] = None) -> List[ProductSchema]:
         """Retorna la lista de productos base desde caché TTL 1800s o mediante 3 consultas planas `noload`."""
         now = time.time()
         if (
@@ -195,6 +202,9 @@ class CatalogService:
             and (now - self._cache_timestamp) < _PRODUCTS_RESPONSE_CACHE_TTL_SECONDS
         ):
             return self._cached_products
+
+        if session is None:
+            raise RuntimeError("Se requiere AsyncSession ante un cache miss de _cached_products.")
 
         prod_res = await session.execute(
             select(ProductEntity).options(
@@ -364,7 +374,7 @@ class CatalogService:
         self._cache_timestamp = now
         return schemas
 
-    async def get_dynamic_filters(self, session: AsyncSession) -> DynamicFiltersSchema:
+    async def get_dynamic_filters(self, session: Optional[AsyncSession] = None) -> DynamicFiltersSchema:
         """
         Calcula dinámicamente las categorías, marcas por categoría y facetas de
         especificaciones técnicas por categoría a partir de los productos activos en BD.
@@ -436,7 +446,7 @@ class CatalogService:
 
     async def get_products(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession] = None,
         search: Optional[str] = None,
         category: Optional[str] = None,
         brand: Optional[str] = None,
@@ -724,7 +734,7 @@ class CatalogService:
 
     async def get_products_serialized_json(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession] = None,
         search: Optional[str] = None,
         category: Optional[str] = None,
         brand: Optional[str] = None,
@@ -812,24 +822,53 @@ class CatalogService:
         self._products_json_cache[cache_key] = (time.time(), self._cache_timestamp, payload_bytes)
         return payload_bytes
 
-    async def _get_or_build_categories_entry(
-        self,
-        session: AsyncSession,
-        *,
+    @staticmethod
+    def build_categories_cache_key(
         store: Optional[str] = None,
         enabled_stores: Optional[str] = None,
-    ) -> Tuple[Dict[str, Any], bytes]:
-        """Obtiene o construye por `GROUP BY` el resumen ligero de categorías activas con caché TTL 1800s."""
+    ) -> Tuple[str, str]:
         clean_store = (
             store.strip().lower()
             if store and store.strip().lower() not in {"", "todos", "todas", "all"}
             else ""
         )
-        allowed_store_ids = sorted(
-            {s.strip().lower() for s in enabled_stores.split(",") if s.strip()}
-        ) if enabled_stores else []
+        allowed_store_ids = (
+            sorted({s.strip().lower() for s in enabled_stores.split(",") if s.strip()})
+            if enabled_stores
+            else []
+        )
+        return (clean_store, ",".join(allowed_store_ids))
 
-        cache_key = (clean_store, ",".join(allowed_store_ids))
+    def get_cached_categories_serialized_json(
+        self,
+        store: Optional[str] = None,
+        enabled_stores: Optional[str] = None,
+    ) -> Optional[bytes]:
+        """Retorna los bytes JSON cacheados de /categories si existen en RAM dentro del TTL."""
+        cache_key = self.build_categories_cache_key(store=store, enabled_stores=enabled_stores)
+        now = time.time()
+        cached_entry = self._categories_cache.get(cache_key)
+        if (
+            cached_entry is not None
+            and (now - cached_entry[0]) < _PRODUCTS_RESPONSE_CACHE_TTL_SECONDS
+        ):
+            return cached_entry[2]
+        return None
+
+    async def _get_or_build_categories_entry(
+        self,
+        session: Optional[AsyncSession] = None,
+        *,
+        store: Optional[str] = None,
+        enabled_stores: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], bytes]:
+        """Obtiene o construye por `GROUP BY` el resumen ligero de categorías activas con caché TTL 1800s."""
+        clean_store, allowed_csv = self.build_categories_cache_key(
+            store=store, enabled_stores=enabled_stores
+        )
+        allowed_store_ids = [s for s in allowed_csv.split(",") if s]
+
+        cache_key = (clean_store, allowed_csv)
         now = time.time()
         cached_entry = self._categories_cache.get(cache_key)
         if (
@@ -837,6 +876,9 @@ class CatalogService:
             and (now - cached_entry[0]) < _PRODUCTS_RESPONSE_CACHE_TTL_SECONDS
         ):
             return (cached_entry[1], cached_entry[2])
+
+        if session is None:
+            raise RuntimeError("Se requiere AsyncSession ante un cache miss de /categories.")
 
         offer_conditions: List[Any] = [
             StoreOfferEntity.product_id == ProductEntity.id,
@@ -884,7 +926,7 @@ class CatalogService:
 
     async def get_categories(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession] = None,
         store: Optional[str] = None,
         enabled_stores: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -896,7 +938,7 @@ class CatalogService:
 
     async def get_categories_serialized_json(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession] = None,
         store: Optional[str] = None,
         enabled_stores: Optional[str] = None,
     ) -> bytes:
@@ -929,7 +971,7 @@ class CatalogService:
         )
 
     async def get_product_by_id(
-        self, product_id: str, session: AsyncSession
+        self, product_id: str, session: Optional[AsyncSession] = None
     ) -> Optional[ProductSchema]:
         """Retorna el detalle completo de un producto por su ID."""
         products = await self._get_base_products(session)
@@ -940,7 +982,7 @@ class CatalogService:
 
     async def get_price_drop_notifications(
         self,
-        session: AsyncSession,
+        session: Optional[AsyncSession] = None,
         product_ids: Optional[str] = None,
     ) -> List[PriceDropNotificationSchema]:
         """
@@ -1638,7 +1680,7 @@ class CatalogService:
         return count
 
     async def get_legacy_products(
-        self, session: AsyncSession, search: Optional[str] = None
+        self, session: Optional[AsyncSession] = None, search: Optional[str] = None
     ) -> List[ProductResponse]:
         """Retrocompatibilidad exacta con GET /products."""
         products = await self._get_base_products(session)

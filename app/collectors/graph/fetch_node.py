@@ -184,7 +184,7 @@ class FetchNode(BaseGraphNode):
                         continue
                     _, clean_offer = canonicalize_store_url(raw_offer_url)
                     scraped_dict["offer_url"] = clean_offer or raw_offer_url
-                    if match_product_universal(target_dict, scraped_dict):
+                    if await asyncio.to_thread(match_product_universal, target_dict, scraped_dict):
                         payload = json.dumps(
                             {"_pre_scraped_offer": True, "offer": scraped_dict},
                             ensure_ascii=False,
@@ -238,7 +238,12 @@ class FetchNode(BaseGraphNode):
 
             # Si es Canal 3 (dork externo), extraer URLs reales de producto de la tienda y descargarlas
             if entry.channel == "channel_3_external_dork":
-                dork_links = extract_store_urls_from_dork_html(raw_content, store_id=store_id, limit=5)
+                dork_links = await asyncio.to_thread(
+                    extract_store_urls_from_dork_html,
+                    raw_content,
+                    store_id=store_id,
+                    limit=5,
+                )
                 for d_link in dork_links:
                     _, clean_d = canonicalize_store_url(d_link)
                     eff_d = clean_d or d_link
@@ -287,14 +292,16 @@ class FetchNode(BaseGraphNode):
             # puedan inspeccionar su tabla de especificaciones y variantes SKU
             if is_search and c_type == "html":
                 effective_query = entry.query_used or broad_q
-                cand_links = extract_search_candidate_links(
+                cand_links = await asyncio.to_thread(
+                    extract_search_candidate_links,
                     html=raw_content,
                     search_url=target_url,
                     broad_model_query=effective_query,
                     limit=5,
                 )
                 if len(cand_links) < 5 and broad_q and broad_q != effective_query:
-                    for extra_link in extract_search_candidate_links(
+                    for extra_link in await asyncio.to_thread(
+                        extract_search_candidate_links,
                         html=raw_content,
                         search_url=target_url,
                         broad_model_query=broad_q,
@@ -312,6 +319,7 @@ class FetchNode(BaseGraphNode):
                         continue
                     seen_fetched_urls.add(dedup_cand_key)
                     cand_html = await self._call_fetch(fetch_callable, eff_cand)
+                    await asyncio.sleep(0.02)
                     if cand_html:
                         docs.append(
                             RawFetchedDocument(

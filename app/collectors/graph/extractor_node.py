@@ -9,6 +9,7 @@ Ejecuta:
 3. Fallback opcional con ScrapeGraphAI (SmartScraperGraph) / LLM estructurado sobre
    `parsed_node.distilled_markdown` cuando `enable_llm_fallback=True`.
 """
+import asyncio
 import json
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -251,7 +252,8 @@ class SchemaExtractorNode(BaseGraphNode):
             if detail_key in detail_results_by_key:
                 continue
             try:
-                offer = self.extract_from_parsed_node(
+                offer = await asyncio.to_thread(
+                    self.extract_from_parsed_node,
                     node_data=parsed_node,
                     target=state.target,
                     enable_llm_fallback=state.enable_llm_fallback,
@@ -268,10 +270,12 @@ class SchemaExtractorNode(BaseGraphNode):
                 detail_results_by_key[detail_key] = None
                 logger.debug(f"[SchemaExtractorNode] Error en {parsed_node.url}: {e}")
                 state.errors.append(f"SchemaExtractorNode error ({parsed_node.url}): {e}")
+            await asyncio.sleep(0.01)
 
         for parsed_node in search_nodes:
             try:
-                offer = self.extract_from_parsed_node(
+                offer = await asyncio.to_thread(
+                    self.extract_from_parsed_node,
                     node_data=parsed_node,
                     target=state.target,
                     enable_llm_fallback=state.enable_llm_fallback,
@@ -289,6 +293,7 @@ class SchemaExtractorNode(BaseGraphNode):
             except Exception as e:
                 logger.debug(f"[SchemaExtractorNode] Error en {parsed_node.url}: {e}")
                 state.errors.append(f"SchemaExtractorNode error ({parsed_node.url}): {e}")
+            await asyncio.sleep(0.01)
 
         state.extracted_offers = extracted
         state.execution_trace.append(

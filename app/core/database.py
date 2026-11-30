@@ -4,6 +4,8 @@ Optimizado para Neon PostgreSQL Serverless Pooler con fallback a SQLite local.
 Garantiza pool_pre_ping, pool_recycle, bajo consumo de RAM (< 15 MB) y compatibilidad total.
 """
 import asyncio
+from contextlib import asynccontextmanager
+import inspect
 import os
 import re
 import sys
@@ -344,6 +346,47 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """Alias retrocompatible de sesión de base de datos."""
     async for s in get_write_db():
         yield s
+
+
+@asynccontextmanager
+async def open_read_db_session(
+    request: Optional[Any] = None,
+) -> AsyncGenerator[AsyncSession, None]:
+    """
+    Abre bajo demanda una sesión solo lectura compatible con `app.dependency_overrides[get_read_db]`.
+    Permite que los endpoints GET cacheados en RAM respondan sin abrir conexiones a Neon.
+    """
+    dep_fn: Callable[[], Any] = get_read_db
+    if request is not None:
+        try:
+            app_obj = (
+                request.scope.get("app")
+                if hasattr(request, "scope")
+                else getattr(request, "app", None)
+            )
+            if app_obj is not None and hasattr(app_obj, "dependency_overrides"):
+                dep_fn = app_obj.dependency_overrides.get(get_read_db, get_read_db)
+        except Exception:
+            dep_fn = get_read_db
+
+    dep_res = dep_fn()
+    if inspect.isasyncgen(dep_res):
+        session = await dep_res.__anext__()
+        try:
+            yield session
+        except BaseException as exc:
+            try:
+                await dep_res.athrow(type(exc), exc, exc.__traceback__)
+            except StopAsyncIteration:
+                pass
+            raise
+        else:
+            await dep_res.aclose()
+    elif inspect.isawaitable(dep_res):
+        session = await dep_res
+        yield session
+    else:
+        yield dep_res
 
 
 def is_transient_db_disconnect_error(exc: BaseException) -> bool:

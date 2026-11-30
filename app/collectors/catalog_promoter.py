@@ -11,6 +11,7 @@ Fase 2B:
 4. Paso 3: Promueve de forma idempotente hacia `products` (ID determinístico `auto_<slug>_<hash8>`),
    `store_offers` y el punto diario en `price_history`, con soporte completo de `dry_run=True` sin escrituras.
 """
+import asyncio
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -1060,6 +1061,8 @@ async def promote_store_listings(
 
     enriched: List[_EnrichedListing] = []
     for idx, row in enumerate(raw_rows):
+        if idx > 0 and idx % 50 == 0:
+            await asyncio.sleep(0.01)
         item = _enrich_raw_listing(row, idx=idx)
         if item is None:
             summary.discarded_invalid_or_outliers += 1
@@ -1083,7 +1086,9 @@ async def promote_store_listings(
     remaining: List[_EnrichedListing] = []
     matched_by_base_prod: Dict[str, List[Tuple[_EnrichedListing, str]]] = {}
 
-    for cand in enriched:
+    for idx_m, cand in enumerate(enriched):
+        if idx_m > 0 and idx_m % 50 == 0:
+            await asyncio.sleep(0.01)
         match_res = _match_existing_product(cand, base_products_meta)
         if match_res is not None:
             base_prod, match_reason = match_res
@@ -1205,8 +1210,10 @@ async def promote_store_listings(
                 base_prod.available_stores_count = len(active_offs)
                 base_prod.updated_at = now_dt
 
-    # 4. Paso 2: Agrupar los listings restantes
-    clusters, cluster_outliers = _cluster_remaining_listings(remaining)
+    # 4. Paso 2: Agrupar los listings restantes sin bloquear el event loop
+    await asyncio.sleep(0.05)
+    clusters, cluster_outliers = await asyncio.to_thread(_cluster_remaining_listings, remaining)
+    await asyncio.sleep(0.05)
     summary.discarded_invalid_or_outliers += cluster_outliers
 
     # 5. Paso 3: Promover grupos multi-tienda y 1-tienda de forma idempotente (exigiendo imagen HTTPS válida)
@@ -1221,7 +1228,9 @@ async def promote_store_listings(
     }
     multi_previews: List[PromotedGroupPreview] = []
 
-    for cluster_members in clusters:
+    for idx_c, cluster_members in enumerate(clusters):
+        if idx_c > 0 and idx_c % 25 == 0:
+            await asyncio.sleep(0.01)
         consolidated_offers = _consolidate_cluster_offers(cluster_members)
         if not consolidated_offers:
             continue

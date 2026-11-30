@@ -4124,6 +4124,424 @@ async def test_database_sanitization_keeps_short_title_and_deletes_conflicting_o
     await test_engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_ram_cache_hit_skips_db_connection_for_products_and_categories(tmp_path):
+    """
+    Verifica que los endpoints GET cacheados en RAM (`/api/v1/products`, `/api/v1/categories`,
+    `/api/v1/filters`, `/api/v1/products/search`, `/api/v1/products/{id}`, `/history`,
+    `/api/v1/notifications/price-drops` y `/products`) NO abren conexión a Neon/BD en cache hit,
+    y abren `open_read_db_session` solo ante cache miss respetando `dependency_overrides[get_read_db]`.
+    """
+    import httpx
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from main import app
+    from app.core.database import Base, get_read_db
+    from app.models.entities import ProductEntity, StoreOfferEntity
+    from app.services.catalog_service import catalog_service
+
+    db_file = tmp_path / "ram_cache_endpoints.db"
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", echo=False)
+    SessionMaker = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with SessionMaker() as seed_session:
+        p = ProductEntity(
+            id="prod_cache_test",
+            title="Laptop Lenovo IdeaPad Slim 5",
+            category="Laptops",
+            brand="Lenovo",
+            best_price=2499.0,
+            original_price=2999.0,
+            best_store_name="Falabella",
+            best_store_url="https://www.falabella.com.pe/falabella-pe/product/1001/ideapad",
+            discount_percentage=17,
+            available_stores_count=1,
+            image_url="https://media.falabella.com/falabellaPE/1001/public",
+            tech_specs_json=json.dumps({"Memoria RAM": "16 GB", "Almacenamiento": "512 GB"}),
+        )
+        seed_session.add(p)
+        await seed_session.flush()
+        seed_session.add(
+            StoreOfferEntity(
+                product_id=p.id,
+                store_id="falabella",
+                store_name="Falabella",
+                price=2499.0,
+                original_price=2999.0,
+                offer_url="https://www.falabella.com.pe/falabella-pe/product/1001/ideapad",
+                is_best_price=True,
+            )
+        )
+        await seed_session.commit()
+
+    db_open_count = 0
+
+    async def counting_override_get_read_db():
+        nonlocal db_open_count
+        db_open_count += 1
+        async with SessionMaker() as read_session:
+            yield read_session
+
+    app.dependency_overrides[get_read_db] = counting_override_get_read_db
+    catalog_service.invalidate_cache()
+    try:
+        # 1. Pre-calentar caché RAM en startup/fin de corte -> luego 0 conexiones a BD
+        async with SessionMaker() as warm_session:
+            warmed = await catalog_service.prewarm_default_products_cache(session=warm_session)
+            assert warmed > 0
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            for ep in [
+                "/api/v1/products",
+                "/api/v1/products?limit=2&category=Laptops",
+                "/api/v1/categories",
+                "/api/v1/filters",
+                "/api/v1/products/search?q=Lenovo",
+                "/api/v1/products/prod_cache_test",
+                "/api/v1/products/prod_cache_test/history",
+                "/api/v1/notifications/price-drops",
+                "/products",
+            ]:
+                resp = await client.get(ep)
+                assert resp.status_code == 200, f"{ep} falló con {resp.status_code}: {resp.text}"
+            assert db_open_count == 0
+
+            # 2. Invalidar caché -> cache miss abre BD 1 vez para products y 1 vez para categories
+            catalog_service.invalidate_cache()
+            r_miss_prod = await client.get("/api/v1/products")
+            assert r_miss_prod.status_code == 200
+            assert db_open_count == 1
+
+            r_miss_cat = await client.get("/api/v1/categories")
+            assert r_miss_cat.status_code == 200
+            assert db_open_count == 2
+
+            # 3. Nuevas lecturas sobre caché ya poblado -> mantienen db_open_count == 2
+            assert (await client.get("/api/v1/products")).status_code == 200
+            assert (await client.get("/api/v1/categories")).status_code == 200
+            assert (await client.get("/api/v1/filters")).status_code == 200
+            assert db_open_count == 2
+    finally:
+        app.dependency_overrides.pop(get_read_db, None)
+        catalog_service.invalidate_cache()
+        await test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_proxy_requests_enforce_minimum_15s_timeout_and_sync_offload(monkeypatch):
+    """
+    Verifica timeout >= 15s cuando hay proxy activo en `http_client.py` (directo conserva 6s/12s)
+    y que clientes HTTP síncronos no bloquean el event loop.
+    """
+    import asyncio
+    import time as pytime
+    from app.collectors import http_client as hc
+    from app.core.config import settings
+
+    proxy_url = "http://user_test:pass_test@proxy.peru.local:8080"
+    monkeypatch.setattr(settings, "PERU_PROXY_URL", proxy_url)
+    monkeypatch.setattr(settings, "PERU_PROXY_STORES", "ripley,efe,curacao")
+    monkeypatch.setattr(settings, "COLLECTOR_TIMEOUT_CONNECT", 6.0)
+    monkeypatch.setattr(settings, "COLLECTOR_TIMEOUT_READ", 12.0)
+
+    assert hc.resolve_effective_timeouts(proxy_url) == (15.0, 15.0)
+    assert hc.resolve_effective_timeouts(None) == (6.0, 12.0)
+
+    hx_proxy_client = hc._build_httpx_client(http2=False, proxy=proxy_url)
+    try:
+        assert hx_proxy_client.timeout.connect >= 15.0
+        assert hx_proxy_client.timeout.read >= 15.0
+    finally:
+        await hx_proxy_client.aclose()
+
+    hx_direct_client = hc._build_httpx_client(http2=False, proxy=None)
+    try:
+        assert hx_direct_client.timeout.connect == 6.0
+        assert hx_direct_client.timeout.read == 12.0
+    finally:
+        await hx_direct_client.aclose()
+
+    recorded = []
+
+    class FakeResp:
+        status_code = 200
+        text = "<html>ok-sync</html>"
+
+    class SyncFakeCurlSession:
+        _closed = False
+
+        def get(self, url, **kwargs):
+            recorded.append((url, dict(kwargs)))
+            pytime.sleep(0.08)
+            return FakeResp()
+
+    monkeypatch.setattr(hc, "get_shared_curl_session", lambda: SyncFakeCurlSession())
+
+    ticks = 0
+    stop_tick = False
+
+    async def ticker():
+        nonlocal ticks
+        while not stop_tick:
+            ticks += 1
+            await asyncio.sleep(0.005)
+
+    t_task = asyncio.create_task(ticker())
+    try:
+        st_ripley, txt_ripley, err_ripley = await hc._request_via_curl_cffi(
+            "https://simple.ripley.com.pe/producto-1",
+            "chrome124",
+        )
+        st_fala, txt_fala, err_fala = await hc._request_via_curl_cffi(
+            "https://www.falabella.com.pe/producto-1",
+            "chrome124",
+        )
+    finally:
+        stop_tick = True
+        await t_task
+
+    assert st_ripley == 200 and txt_ripley == "<html>ok-sync</html>" and err_ripley is None
+    assert recorded[0][1]["timeout"] == (15.0, 15.0)
+    assert recorded[0][1]["proxy"] == proxy_url
+
+    assert st_fala == 200 and txt_fala == "<html>ok-sync</html>" and err_fala is None
+    assert recorded[1][1]["timeout"] == (6.0, 12.0)
+    assert "proxy" not in recorded[1][1]
+    assert ticks >= 6
+
+
+@pytest.mark.asyncio
+async def test_scheduler_and_sync_default_discover_missing_stores_false(tmp_path, monkeypatch):
+    """
+    Verifica que:
+    - `run_scheduled_price_update` tiene `discover_missing_stores=False` por defecto;
+    - `sync_all_catalog_products(..., discover_missing_stores=False)` NO habilita búsqueda en cascada
+      ni siquiera cuando `fetch_page is default_fetch_page`;
+    - `python -m app.worker` soporta `--discover-missing-stores` (por defecto False);
+    - `main.py` pasa `discover_missing_stores=False` al programador y Catch-Up.
+    """
+    import inspect
+    from pathlib import Path
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from app import worker as worker_mod
+    from app.collectors import orchestrator as orch_mod
+    from app.collectors.graph.state import GraphState, ProductTargetSpec
+    from app.core.database import Base
+
+    sig_sched = inspect.signature(orch_mod.orchestrator.run_scheduled_price_update)
+    assert sig_sched.parameters["discover_missing_stores"].default is False
+
+    parser = worker_mod.build_arg_parser()
+    assert parser.parse_args([]).discover_missing_stores is False
+    assert parser.parse_args(["--discover-missing-stores"]).discover_missing_stores is True
+
+    main_src = Path("main.py").read_text(encoding="utf-8")
+    assert "discover_missing_stores=False" in main_src
+
+    db_file = tmp_path / "sync_discovery_default.db"
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", echo=False)
+    SessionMaker = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    recorded_cascade_flags = []
+
+    async def fake_execute_state(
+        target_product,
+        stores_to_check=None,
+        enable_cascade_search=False,
+        fetch_fn=None,
+    ):
+        recorded_cascade_flags.append(bool(enable_cascade_search))
+        return GraphState(target=ProductTargetSpec(id=str(target_product.get("id") or "x"), title=target_product["title"]))
+
+    sample_catalog = [
+        {
+            "id": "prod_test_1",
+            "title": "Apple iPhone 16 128GB",
+            "category": "Smartphones",
+            "brand": "Apple",
+            "image_url": "https://media.falabella.com/falabellaPE/12345/public",
+            "description": "Test",
+            "features": [],
+            "tech_specs": {"Almacenamiento": "128 GB"},
+            "store_urls": {"falabella": "https://www.falabella.com.pe/falabella-pe/product/12345/iphone-16"},
+        }
+    ]
+    monkeypatch.setattr(orch_mod, "CATALOG_PRODUCTS", sample_catalog)
+    monkeypatch.setattr(orch_mod, "fetch_page", orch_mod.default_fetch_page)
+    monkeypatch.setattr(orch_mod.orchestrator.graph, "execute_state", fake_execute_state)
+
+    async def noop_sanitize(*args, **kwargs):
+        return {"removed_offers": 0}
+
+    monkeypatch.setattr(orch_mod.orchestrator, "sanitize_database_offers", noop_sanitize)
+
+    assert orch_mod.fetch_page is orch_mod.default_fetch_page
+    async with SessionMaker() as session:
+        await orch_mod.orchestrator.sync_all_catalog_products(
+            session=session,
+            discover_missing_stores=False,
+            session_factory=SessionMaker,
+        )
+
+    assert recorded_cascade_flags == [False]
+    await test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_non_blocking_event_loop_during_parse_and_category_crawl(monkeypatch):
+    """
+    Verifica que `ParseNode.execute` y `crawl_categories` ejecuten parseo bloqueante
+    en hilo de fondo (`asyncio.to_thread`) dejando fluir el event loop de FastAPI.
+    """
+    import asyncio
+    import time as pytime
+    from app.collectors import category_crawler as cc_mod
+    from app.collectors.category_registry import get_store_category_sources as orig_get_sources
+    from app.collectors.graph.parse_node import ParseNode
+    from app.collectors.graph.state import GraphState, ParsedPageNodeData, ProductTargetSpec, RawFetchedDocument
+
+    def slow_parse_doc(self, doc, broad_model_query=None):
+        pytime.sleep(0.10)
+        return ParsedPageNodeData(
+            store_id=doc.store_id,
+            url=doc.url,
+            canonical_url=doc.canonical_url,
+            channel=doc.channel,
+        )
+
+    monkeypatch.setattr(ParseNode, "parse_single_document", slow_parse_doc)
+
+    state = GraphState(
+        target=ProductTargetSpec(id="p1", title="Laptop Test"),
+        fetched_documents=[
+            RawFetchedDocument(
+                store_id="falabella",
+                url="https://www.falabella.com.pe/falabella-pe/product/1/x",
+                canonical_url="https://www.falabella.com.pe/falabella-pe/product/1/x",
+                channel="channel_1_seed_cache",
+                content="<html><body><h1>Laptop Test</h1></body></html>",
+            )
+        ],
+    )
+
+    ticks_parse = 0
+    stop_parse = False
+
+    async def tick_loop():
+        nonlocal ticks_parse
+        while not stop_parse:
+            ticks_parse += 1
+            await asyncio.sleep(0.005)
+
+    t1 = asyncio.create_task(tick_loop())
+    try:
+        out_state = await ParseNode().execute(state)
+    finally:
+        stop_parse = True
+        await t1
+
+    assert len(out_state.parsed_nodes) == 1
+    assert ticks_parse >= 8
+
+    # También comprobar `crawl_categories` con parseo síncrono pesado
+    def slow_parse_cat(*, store, html_or_json, page_url, category_spec, is_broad_category=False):
+        pytime.sleep(0.10)
+        return cc_mod.ParsedCategoryPageResult(raw_cards_seen=1, listings=[])
+
+    monkeypatch.setattr(cc_mod, "parse_category_listing_page", slow_parse_cat)
+    sample_sources = orig_get_sources(stores=["falabella"], categories=["laptops"])[:1]
+    assert len(sample_sources) == 1
+    monkeypatch.setattr(
+        cc_mod,
+        "get_store_category_sources",
+        lambda stores=None, categories=None: sample_sources,
+    )
+
+    ticks_crawl = 0
+    stop_crawl = False
+
+    async def tick_crawl():
+        nonlocal ticks_crawl
+        while not stop_crawl:
+            ticks_crawl += 1
+            await asyncio.sleep(0.005)
+
+    t2 = asyncio.create_task(tick_crawl())
+    try:
+        crawl_res = await cc_mod.crawl_categories(
+            stores=["falabella"],
+            categories=["laptops"],
+            max_pages=1,
+            dry_run=True,
+            fetch_fn=lambda url: asyncio.sleep(0, result="<html>ok</html>"),
+        )
+    finally:
+        stop_crawl = True
+        await t2
+
+    assert crawl_res.pages_fetched == 1
+    assert ticks_crawl >= 8
+
+
+def test_identity_mismatch_logs_at_debug_not_warning(caplog):
+    """
+    Verifica que los descartes rutinarios `[IDENTITY_MISMATCH]` en `validate_product_identity`
+    se registren en nivel `DEBUG` (no `WARNING`) manteniendo intacta la validación estricta.
+    """
+    import logging
+    from app.collectors.validators import validate_product_identity
+
+    caplog.set_level(logging.DEBUG)
+    caplog.clear()
+
+    # Caso 1: mismatch explícito de capacidad
+    res_storage = validate_product_identity(
+        canonical_title="Apple iPhone 16 256GB",
+        scraped_title="Apple iPhone 16 512GB",
+        scraped_url="https://www.falabella.com.pe/falabella-pe/product/999/iphone-16-512gb",
+        store_id="falabella",
+    )
+    assert res_storage is False
+
+    # Caso 2: mismatch de sufijo de gama (Pro vs base)
+    res_tier = validate_product_identity(
+        canonical_title="Apple iPhone 16 256GB",
+        scraped_title="Apple iPhone 16 Pro 256GB",
+        scraped_url="https://www.ripley.com.pe/iphone-16-pro-256gb-20001",
+        store_id="ripley",
+    )
+    assert res_tier is False
+
+    # Caso 3: accesorio intruso (Funda)
+    res_acc = validate_product_identity(
+        canonical_title="Samsung Galaxy S24 256GB",
+        scraped_title="Funda MagSafe para Samsung Galaxy S24 256GB",
+        scraped_url="https://www.ripley.com.pe/funda-samsung-s24-20002",
+        store_id="ripley",
+    )
+    assert res_acc is False
+
+    mismatch_records = [
+        rec for rec in caplog.records if "[IDENTITY_MISMATCH]" in rec.getMessage()
+    ]
+    assert len(mismatch_records) >= 3
+    assert all(rec.levelno == logging.DEBUG for rec in mismatch_records)
+    assert not any(
+        rec.levelno >= logging.WARNING and "[IDENTITY_MISMATCH]" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+
 
 
 
