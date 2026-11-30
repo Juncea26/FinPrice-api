@@ -67,9 +67,20 @@ COMPOUND_COLOR_PHRASES: Tuple[str, ...] = (
     "sunrise orange",
     "rose gold",
     "zabriskie beige",
+    "light green",
+    "dark green",
+    "misty green",
+    "sprout green",
     "light violet",
     "dark blue",
     "light blue",
+    "ice blue",
+    "velvet black",
+    "phantom black",
+    "mystic bronze",
+    "pearl white",
+    "pastel pink",
+    "sunset gold",
     "graphite gray",
     "graphite grey",
     "awesome graphite",
@@ -77,6 +88,34 @@ COMPOUND_COLOR_PHRASES: Tuple[str, ...] = (
     "awesome navy",
     "awesome iceblue",
 )
+
+# Modificadores de tono/color compuestos: solo se eliminan cuando acompañan a un color
+# o quedan huérfanos al final del título. REGLA ESTRICTA: "lite" NUNCA debe incluirse aquí.
+COLOR_MODIFIER_TOKENS: Set[str] = {
+    "light",
+    "dark",
+    "deep",
+    "misty",
+    "velvet",
+    "sprout",
+    "meteor",
+    "stellar",
+    "sunrise",
+    "sunset",
+    "midnight",
+    "space",
+    "sky",
+    "ice",
+    "awesome",
+    "phantom",
+    "mystic",
+    "pearl",
+    "pastel",
+    "claro",
+    "clara",
+    "oscuro",
+    "oscura",
+}
 
 # Diccionario completo de tokens de color individuales (Español + Inglés, con y sin tilde)
 SINGLE_COLOR_TOKENS: Set[str] = {
@@ -227,6 +266,14 @@ _COMPOUND_PATTERNS = [
 _NORMALIZED_SINGLE_COLORS: Set[str] = {
     _strip_accents(tok.lower()) for tok in SINGLE_COLOR_TOKENS
 }
+_NORMALIZED_COLOR_MODIFIERS: Set[str] = {
+    _strip_accents(tok.lower()) for tok in COLOR_MODIFIER_TOKENS
+} - {"lite"}
+
+
+def _extract_word_core(token: str) -> str:
+    core = re.sub(r"^[^\w]+|[^\w]+$", "", token, flags=re.UNICODE)
+    return _strip_accents(core.lower()) if core else ""
 
 
 def is_color_token(token: str) -> bool:
@@ -237,16 +284,24 @@ def is_color_token(token: str) -> bool:
     return norm in _NORMALIZED_SINGLE_COLORS
 
 
+def _is_color_modifier_token(token: str) -> bool:
+    """Indica si una palabra es un modificador compuesto de color (excluyendo estrictamente 'lite')."""
+    if not token:
+        return False
+    norm = _strip_accents(token.strip().lower())
+    return norm != "lite" and norm in _NORMALIZED_COLOR_MODIFIERS
+
+
 def strip_color_tokens(text: str) -> str:
     """
     Elimina todos los tokens y frases compuestas de color (en español e inglés)
-    de un título o cadena de texto, limpiando guiones o separadores residuales
-    sin alterar el modelo, chip, pulgadas ni capacidades técnicas.
+    de un título o cadena de texto, incluyendo modificadores de tono huérfanos al final
+    (p. ej. "Light Green" o "Light" residual) sin eliminar jamás gamas de modelo ("Lite").
 
     Ejemplos:
     - "Apple iPhone 16 128GB Negro" -> "Apple iPhone 16 128GB"
-    - "Xiaomi Redmi Note 15 Pro 5G 512GB 12GB RAM Café Moca" -> "Xiaomi Redmi Note 15 Pro 5G 512GB 12GB RAM"
-    - "Samsung Galaxy Tab S10 FE 128GB Wi-Fi - Gris Grafito" -> "Samsung Galaxy Tab S10 FE 128GB Wi-Fi"
+    - "Samsung Galaxy S26 Fe 128 GB Light Green" -> "Samsung Galaxy S26 Fe 128 GB"
+    - "Honor Magic 8 Lite 256GB" -> "Honor Magic 8 Lite 256GB"
     """
     if not text or not str(text).strip():
         return ""
@@ -257,27 +312,65 @@ def strip_color_tokens(text: str) -> str:
     for pat in _COMPOUND_PATTERNS:
         cleaned = pat.sub(" ", cleaned)
 
-    # Eliminar también la etiqueta "Color:" si antecede a un color
+    # Eliminar la etiqueta "Color:" cuando introduce un color
     cleaned = re.sub(r"\bcolor\s*:\s*", " ", cleaned, flags=re.IGNORECASE)
 
-    # 2. Filtrar palabras individuales cuyo equivalente sin tilde esté en _NORMALIZED_SINGLE_COLORS
-    # Conservando intactos signos como 11", 55", Wi-Fi, etc.
+    # 2. Identificar colores base y propagar hacia modificadores compuestos adyacentes
     raw_parts = cleaned.split()
-    kept_parts = []
-    for part in raw_parts:
-        # Limpiar puntuación lateral solo para evaluar si la palabra es un color
-        word_core = re.sub(r"^[^\w]+|[^\w]+$", "", part, flags=re.UNICODE)
-        if word_core and is_color_token(word_core):
-            if kept_parts:
-                prev_core = re.sub(r"^[^\w]+|[^\w]+$", "", kept_parts[-1], flags=re.UNICODE)
-                if _strip_accents(prev_core.lower()) == "color":
-                    kept_parts.pop()
+    cores = [_extract_word_core(part) for part in raw_parts]
+    removed = [bool(core and is_color_token(core)) for core in cores]
+
+    changed = True
+    while changed:
+        changed = False
+        for i, core in enumerate(cores):
+            if removed[i] or not core or not _is_color_modifier_token(core):
+                continue
+
+            # Buscar vecino no-puntuación a la izquierda y a la derecha
+            left_idx = i - 1
+            while left_idx >= 0 and not cores[left_idx]:
+                left_idx -= 1
+            right_idx = i + 1
+            while right_idx < len(cores) and not cores[right_idx]:
+                right_idx += 1
+
+            has_removed_neighbor = (
+                (left_idx >= 0 and removed[left_idx])
+                or (right_idx < len(cores) and removed[right_idx])
+            )
+            if has_removed_neighbor:
+                removed[i] = True
+                changed = True
+
+    # Limpiar etiqueta suelta "Color" únicamente si precede inmediatamente a un color/modificador eliminado
+    for i, core in enumerate(cores):
+        if not removed[i] and core == "color":
+            prev_idx = i - 1
+            while prev_idx >= 0 and not cores[prev_idx]:
+                prev_idx -= 1
+            next_idx = i + 1
+            while next_idx < len(cores) and not cores[next_idx]:
+                next_idx += 1
+            if (prev_idx < 0 or cores[prev_idx] != "a") and (next_idx < len(cores) and removed[next_idx]):
+                removed[i] = True
+
+    kept_parts = [part for i, part in enumerate(raw_parts) if not removed[i]]
+
+    # 3. Limpiar modificadores de color que quedaron huérfanos al final del título
+    while kept_parts:
+        last_core = _extract_word_core(kept_parts[-1])
+        if not last_core:
+            kept_parts.pop()
             continue
-        kept_parts.append(part)
+        if _is_color_modifier_token(last_core):
+            kept_parts.pop()
+            continue
+        break
 
     result = " ".join(kept_parts)
 
-    # 3. Limpiar guiones, barras o comas sueltas al final o duplicadas (ej. "Wi-Fi - " -> "Wi-Fi")
+    # 4. Limpiar guiones, barras o comas sueltas al final o duplicadas (ej. "Wi-Fi - " -> "Wi-Fi")
     result = re.sub(r"\s+[-–—,/:]+\s*$", "", result)
     result = re.sub(r"\s+[-–—]\s+[-–—]\s+", " - ", result)
     result = re.sub(r"\(\s*\)", "", result)

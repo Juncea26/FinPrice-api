@@ -43,14 +43,18 @@ from app.collectors.parsers.hiraoka import (
 from app.collectors.parsers.ripley import (
     _build_ripley_item_url,
     _extract_ripley_search_item_prices,
+    _extract_url_sku_token,
     _index_ripley_dom_links,
     _is_ripley_node_in_stock,
     _is_ripley_search_item_official,
     clean_number as clean_ripley_number,
+    resolve_ripley_available_variant,
 )
 from app.collectors.parsers.vtex_cencosud import (
     _extract_cencosud_card_price_from_offer,
+    build_vtex_canonical_product_url,
     clean_number as clean_vtex_number,
+    is_vtex_1p_offer_available,
 )
 from app.collectors.spec_extractor import normalize_brand
 from app.collectors.tech_normalizer import (
@@ -205,6 +209,7 @@ class SourceCrawlStats:
     extracted_1p: int = 0
     inserted: int = 0
     updated: int = 0
+    deactivated_stale: int = 0
     discarded_marketplace: int = 0
     discarded_filtered: int = 0
 
@@ -218,6 +223,7 @@ class CategoryCrawlSummary:
     extracted_1p: int = 0
     inserted: int = 0
     updated: int = 0
+    deactivated_stale: int = 0
     discarded_marketplace: int = 0
     discarded_filtered: int = 0
     dry_run: bool = False
@@ -632,6 +638,37 @@ def _extract_falabella_group_listings(
     return result
 
 
+def _index_ripley_dom_oos_skus(soup: BeautifulSoup) -> Set[str]:
+    """Indexa SKUs/partNumbers de tarjetas DOM de Ripley que muestran 'Pronto disponible' / 'Agotado' / 'Sin stock'."""
+    clean_soup = BeautifulSoup(str(soup), "lxml")
+    for noise in clean_soup.select(
+        "aside, nav, header, footer, [class*='filter'], [class*='facet'], [id*='filter'], [class*='sidebar']"
+    ):
+        noise.decompose()
+
+    oos_tokens: Set[str] = set()
+    oos_markers = ("pronto disponible", "sin stock", "agotado", "no disponible")
+    for card in clean_soup.select(".catalog-product-item, [data-partnumber]"):
+        card_txt = card.get_text(" ", strip=True).lower()
+        has_oos = (
+            bool(card.select_one(".out-of-stock, .product-out-of-stock, [class*='out-of-stock'], [class*='unavailable']"))
+            or any(tok in card_txt for tok in oos_markers)
+        )
+        if not has_oos:
+            continue
+        pn = str(card.get("data-partnumber") or "").strip().lower()
+        if pn:
+            oos_tokens.add(pn)
+            oos_tokens.add(pn.rstrip("p"))
+        link_el = card if card.name == "a" else card.select_one("a[href]")
+        if link_el and link_el.get("href"):
+            tok = _extract_url_sku_token(str(link_el.get("href")))
+            if tok:
+                oos_tokens.add(tok)
+                oos_tokens.add(tok.rstrip("p"))
+    return oos_tokens
+
+
 def _extract_ripley_listings(
     html: str,
     page_url: str,
@@ -660,19 +697,53 @@ def _extract_ripley_listings(
 
     if search_items:
         url_by_sku = _index_ripley_dom_links(soup, page_url)
+        dom_oos_skus = _index_ripley_dom_oos_skus(soup)
         for item in search_items:
             result.raw_cards_seen += 1
-            item_url = _build_ripley_item_url(item, url_by_sku, page_url)
+            base_item_url = _build_ripley_item_url(item, url_by_sku, page_url)
+            var_in_stock, chosen_sku, eff_item_url, var_best_p, var_list_p, has_exp_var_stock = (
+                resolve_ripley_available_variant(
+                    item,
+                    base_url=base_item_url,
+                    url_by_sku=url_by_sku,
+                )
+            )
+            item_url = eff_item_url or base_item_url
             if not _is_ripley_search_item_official(item, item_url):
                 result.discarded_marketplace += 1
                 continue
 
-            best_p, list_p = _extract_ripley_search_item_prices(item)
+            if var_best_p is not None:
+                best_p, list_p = (var_best_p, var_list_p)
+            else:
+                best_p, list_p = _extract_ripley_search_item_prices(item)
             if not best_p:
                 result.discarded_filtered += 1
                 continue
 
-            in_stock = item.get("inStock") is not False and _is_ripley_node_in_stock(item) is not False
+            item_tokens: Set[str] = set()
+            for tok_cand in (
+                chosen_sku,
+                item.get("partNumber"),
+                item.get("parentProductID"),
+                item.get("sku"),
+                _extract_url_sku_token(item_url),
+            ):
+                tok_s = str(tok_cand or "").strip().lower()
+                if tok_s:
+                    item_tokens.add(tok_s)
+                    item_tokens.add(tok_s.rstrip("p"))
+
+            if not var_in_stock:
+                in_stock = False
+            elif has_exp_var_stock:
+                in_stock = True
+            else:
+                in_stock = (
+                    item.get("inStock") is not False
+                    and not (item_tokens & dom_oos_skus)
+                )
+
             img_u = None
             raw_primary = item.get("primaryImage")
             if isinstance(raw_primary, str):
@@ -695,7 +766,7 @@ def _extract_ripley_listings(
                             break
 
             raw_sku = str(
-                item.get("partNumber") or item.get("parentProductID") or item.get("sku") or ""
+                chosen_sku or item.get("partNumber") or item.get("parentProductID") or item.get("sku") or ""
             ).strip()
             seller_val = str(item.get("seller") or item.get("sellerName") or "Ripley").strip()
 
@@ -1003,14 +1074,14 @@ def _extract_vtex_listings(
 
             raw_title = str(item_dict.get("productName") or item_dict.get("productTitle") or "").strip()
             raw_brand = str(item_dict.get("brand") or "").strip()
-            raw_link = str(item_dict.get("link") or "").strip()
-            if not raw_link and item_dict.get("linkText"):
-                host = urlparse(page_url).netloc or ("www.metro.pe" if store == "metro" else "www.wong.pe")
-                raw_link = f"https://{host}/{str(item_dict['linkText']).strip('/')}/p"
-            if not raw_link:
+            item_url = build_vtex_canonical_product_url(
+                item_dict,
+                default_url=page_url,
+                store_hint=store,
+            )
+            if not item_url:
                 result.discarded_filtered += 1
                 continue
-            item_url = urljoin(page_url, raw_link)
 
             sku_list = item_dict.get("items") or []
             saw_any_seller = False
@@ -1021,10 +1092,6 @@ def _extract_vtex_listings(
             chosen_ean: Optional[str] = None
             chosen_img: Optional[str] = None
             chosen_seller_name: Optional[str] = None
-
-            fallback_1p_price: Optional[float] = None
-            fallback_1p_orig: Optional[float] = None
-            fallback_sku_id: Optional[str] = None
 
             for sku_item in sku_list:
                 if not isinstance(sku_item, dict):
@@ -1054,9 +1121,8 @@ def _extract_vtex_listings(
                         continue
 
                     offer = seller.get("commertialOffer") or {}
-                    avail_qty = offer.get("AvailableQuantity", 1)
-                    is_avail_flag = offer.get("IsAvailable", True)
-                    seller_in_stock = (avail_qty is None or int(avail_qty) > 0) and (is_avail_flag is not False)
+                    if not is_vtex_1p_offer_available(offer, require_is_available_flag=False):
+                        continue
 
                     p = clean_vtex_number(offer.get("Price") or offer.get("spotPrice"))
                     lp = clean_vtex_number(offer.get("ListPrice") or offer.get("PriceWithoutDiscount"))
@@ -1065,29 +1131,18 @@ def _extract_vtex_listings(
                         eff_p = min(p, card_p) if card_p else p
                         eff_lp = lp if (lp and lp > eff_p) else max(p, eff_p)
 
-                        if seller_in_stock:
-                            best_in_stock = True
-                            if best_1p_price is None or eff_p < best_1p_price:
-                                best_1p_price = eff_p
-                                orig_1p_price = eff_lp
-                                chosen_sku_id = sku_id
-                                chosen_ean = sku_ean or chosen_ean
-                                chosen_img = sku_img or chosen_img
-                                chosen_seller_name = str(
-                                    seller.get("sellerName") or _STORE_DISPLAY_SELLER_NAMES[store]
-                                )
-                        elif fallback_1p_price is None or eff_p < fallback_1p_price:
-                            fallback_1p_price = eff_p
-                            fallback_1p_orig = eff_lp
-                            fallback_sku_id = sku_id
+                        best_in_stock = True
+                        if best_1p_price is None or eff_p < best_1p_price:
+                            best_1p_price = eff_p
+                            orig_1p_price = eff_lp
+                            chosen_sku_id = sku_id
+                            chosen_ean = sku_ean or chosen_ean
+                            chosen_img = sku_img or chosen_img
+                            chosen_seller_name = str(
+                                seller.get("sellerName") or _STORE_DISPLAY_SELLER_NAMES[store]
+                            )
 
-            if not best_1p_price and fallback_1p_price:
-                best_1p_price = fallback_1p_price
-                orig_1p_price = fallback_1p_orig
-                chosen_sku_id = fallback_sku_id
-                best_in_stock = False
-
-            if best_1p_price is None:
+            if not best_in_stock or best_1p_price is None:
                 if saw_any_seller:
                     result.discarded_marketplace += 1
                 else:
@@ -1201,6 +1256,7 @@ def _deduplicate_listing_batch(listings: Sequence[ScrapedListing]) -> List[Scrap
 async def upsert_store_listings(
     session: AsyncSession,
     listings: Sequence[ScrapedListing],
+    commit: bool = True,
 ) -> Tuple[int, int]:
     """
     Inserta o actualiza listings 1P en `store_listings` de manera idempotente:
@@ -1290,8 +1346,35 @@ async def upsert_store_listings(
                 row_by_url[item.url] = new_row
                 inserted += 1
 
-    await session.commit()
+    if commit:
+        await session.commit()
     return (inserted, updated)
+
+
+async def deactivate_stale_store_listings(
+    session: AsyncSession,
+    *,
+    store: str,
+    category: str,
+    seen_skus: Set[str],
+    seen_urls: Set[str],
+    commit: bool = True,
+) -> int:
+    """Marca `in_stock=False` en `store_listings` activos de `(store, category)` no vistos en el último barrido."""
+    stmt = select(StoreListing).where(
+        StoreListing.store == store,
+        StoreListing.category == category,
+        StoreListing.in_stock.is_(True),
+    )
+    res = await session.execute(stmt)
+    deactivated = 0
+    for row in res.scalars().all():
+        if row.store_sku not in seen_skus and row.url not in seen_urls:
+            row.in_stock = False
+            deactivated += 1
+    if commit:
+        await session.commit()
+    return deactivated
 
 
 def _bump_bucket(bucket: Dict[str, Dict[str, int]], key: str, stats: SourceCrawlStats) -> None:
@@ -1347,6 +1430,16 @@ async def crawl_categories(
     summary = CategoryCrawlSummary(dry_run=dry_run)
     all_listings: List[ScrapedListing] = []
     source_stats_map: Dict[Tuple[str, str], SourceCrawlStats] = {}
+    seen_skus_by_pair: Dict[Tuple[str, str], Set[str]] = {}
+    seen_urls_by_pair: Dict[Tuple[str, str], Set[str]] = {}
+    completed_pairs: Set[Tuple[str, str]] = set()
+    failed_pairs: Set[Tuple[str, str]] = set()
+    total_sources_by_pair: Dict[Tuple[str, str], int] = {}
+    for src in sources:
+        if get_category_spec(src.category) is not None:
+            k_src = (src.store, src.category)
+            total_sources_by_pair[k_src] = total_sources_by_pair.get(k_src, 0) + 1
+    processed_sources_by_pair: Dict[Tuple[str, str], int] = {}
 
     for source in sources:
         spec = get_category_spec(source.category)
@@ -1354,6 +1447,10 @@ async def crawl_categories(
             continue
 
         key = (source.store, source.category)
+        processed_sources_by_pair[key] = processed_sources_by_pair.get(key, 0) + 1
+        is_last_source_for_pair = (
+            processed_sources_by_pair[key] >= total_sources_by_pair.get(key, 1)
+        )
         st = source_stats_map.get(key)
         if st is None:
             st = SourceCrawlStats(store=source.store, category=source.category)
@@ -1370,12 +1467,16 @@ async def crawl_categories(
                 try:
                     raw_payload = await eff_fetch_fn(page_url)
                 except Exception as exc:
+                    if page_num == 1:
+                        failed_pairs.add(key)
                     logger.warning(
                         f"Error descargando listado {source.store}/{source.category} p.{page_num} ({page_url}): {exc}"
                     )
                     break
 
                 if not raw_payload:
+                    if page_num == 1:
+                        failed_pairs.add(key)
                     break
 
                 st.pages_fetched += 1
@@ -1408,19 +1509,82 @@ async def crawl_categories(
             st.extracted_1p += len(source_listings)
             all_listings.extend(source_listings)
 
-            # 2. Persistir este lote en una sesión corta nueva con reintento ante desconexión de Neon y cerrarla de inmediato
+            if source_listings:
+                completed_pairs.add(key)
+                seen_skus_by_pair.setdefault(key, set()).update(it.store_sku for it in source_listings)
+                seen_urls_by_pair.setdefault(key, set()).update(it.url for it in source_listings)
+                for it in source_listings:
+                    eff_pair = (it.store, it.category)
+                    seen_skus_by_pair.setdefault(eff_pair, set()).add(it.store_sku)
+                    seen_urls_by_pair.setdefault(eff_pair, set()).add(it.url)
+
+            # 2. Persistir este lote en una sesión corta nueva (y desactivar obsoletos al cerrar el par)
+            should_deactivate_now = (
+                (not dry_run)
+                and is_last_source_for_pair
+                and (key in completed_pairs)
+                and (key not in failed_pairs)
+            )
             if not dry_run and source_listings:
                 batch_to_persist = list(source_listings)
-                ins, upd = await run_with_short_session(
-                    lambda short_session, _items=batch_to_persist: upsert_store_listings(short_session, _items),
+                cleanup_skus = set(seen_skus_by_pair.get(key, set()))
+                cleanup_urls = set(seen_urls_by_pair.get(key, set()))
+
+                async def _persist_and_cleanup(
+                    short_session: AsyncSession,
+                    _items=batch_to_persist,
+                    _deact=should_deactivate_now,
+                    _s=source.store,
+                    _c=source.category,
+                    _skus=cleanup_skus,
+                    _urls=cleanup_urls,
+                ) -> Tuple[int, int, int]:
+                    ins_c, upd_c = await upsert_store_listings(
+                        short_session,
+                        _items,
+                        commit=(not _deact),
+                    )
+                    deact_c = 0
+                    if _deact:
+                        deact_c = await deactivate_stale_store_listings(
+                            short_session,
+                            store=_s,
+                            category=_c,
+                            seen_skus=_skus,
+                            seen_urls=_urls,
+                            commit=True,
+                        )
+                    return (ins_c, upd_c, deact_c)
+
+                ins, upd, deact = await run_with_short_session(
+                    _persist_and_cleanup,
                     session_factory=eff_session_factory,
                     max_attempts=2,
                     operation_name=f"crawl_upsert_listings:{source.store}:{source.category}",
                 )
                 st.inserted += ins
                 st.updated += upd
+                st.deactivated_stale += deact
+            elif should_deactivate_now:
+                cleanup_skus = set(seen_skus_by_pair.get(key, set()))
+                cleanup_urls = set(seen_urls_by_pair.get(key, set()))
+                deact = await run_with_short_session(
+                    lambda short_session, _s=source.store, _c=source.category, _skus=cleanup_skus, _urls=cleanup_urls: deactivate_stale_store_listings(
+                        short_session,
+                        store=_s,
+                        category=_c,
+                        seen_skus=_skus,
+                        seen_urls=_urls,
+                        commit=True,
+                    ),
+                    session_factory=eff_session_factory,
+                    max_attempts=2,
+                    operation_name=f"crawl_deactivate_stale:{source.store}:{source.category}",
+                )
+                st.deactivated_stale += deact
             await asyncio.sleep(0.05)
         except Exception as src_exc:
+            failed_pairs.add(key)
             logger.error(
                 f"[CRAWL_SOURCE_ERROR] Error imprevisto procesando {source.store}/{source.category}: {src_exc}. "
                 "Continuando con el resto de categorías."
@@ -1441,6 +1605,7 @@ async def crawl_categories(
         summary.extracted_1p += st.extracted_1p
         summary.inserted += st.inserted
         summary.updated += st.updated
+        summary.deactivated_stale += st.deactivated_stale
         summary.discarded_marketplace += st.discarded_marketplace
         summary.discarded_filtered += st.discarded_filtered
         _bump_bucket(summary.by_store, st.store, st)

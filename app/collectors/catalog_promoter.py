@@ -19,6 +19,7 @@ import json
 import re
 import statistics
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -138,6 +139,79 @@ class _EnrichedListing:
     store_parent_id: Optional[str] = None
     model_core_key: Optional[Tuple[str, str, str, str]] = None
     is_incomplete_spec: bool = False
+    last_seen_at: Optional[datetime] = None
+
+
+def _to_naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _is_same_peru_day_or_recent_cut(
+    scraped_at: Optional[datetime],
+    now_dt: datetime,
+    today_peru: date,
+) -> bool:
+    """Indica si `scraped_at` corresponde al día actual en Perú o al corte reciente (<= 12h)."""
+    ts = _to_naive_utc(scraped_at)
+    if ts is None:
+        return False
+    ts_peru_date = ts.replace(tzinfo=timezone.utc).astimezone(ZoneInfo("America/Lima")).date()
+    if ts_peru_date == today_peru:
+        return True
+    return abs((_to_naive_utc(now_dt) - ts).total_seconds()) <= (12 * 3600)
+
+
+def _extract_store_specific_sku(store_id: str, url: str, raw_sku: str = "") -> str:
+    """Extrae el identificador de variante/SKU específico (sin colapsar colores distintos)."""
+    s_id = (store_id or "").strip().lower()
+    path = (url or "").split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    last_seg = path.rsplit("/", 1)[-1] if path else ""
+
+    if s_id == "ripley":
+        m = re.search(r"-([0-9]+)p?$", last_seg, flags=re.IGNORECASE)
+        if m:
+            return m.group(1).lower()
+        return re.sub(r"[^a-z0-9]", "", str(raw_sku or "").strip().lower()).rstrip("p")
+
+    if s_id in {"falabella", "tottus"}:
+        m = re.match(
+            r"^/(?:falabella-pe|tottus-pe)/(?:product|articulo)/[^/]+/[^/]+/([^/?#]+)$",
+            path,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            return m.group(1).strip().lower()
+
+    return str(raw_sku or "").strip().lower()
+
+
+def _is_same_offer_url_or_sku(
+    store_id: str,
+    existing_url: str,
+    cand_url: str,
+    cand_sku: str = "",
+) -> bool:
+    """Determina si el listing candidato corresponde exactamente a la misma URL/SKU que una oferta."""
+    _, clean_ex = canonicalize_store_url(existing_url or "")
+    _, clean_ca = canonicalize_store_url(cand_url or "")
+    norm_ex = (clean_ex or existing_url or "").strip().rstrip("/").lower()
+    norm_ca = (clean_ca or cand_url or "").strip().rstrip("/").lower()
+    if norm_ex and norm_ca and norm_ex == norm_ca:
+        return True
+
+    s_id = (store_id or "").strip().lower()
+    ex_sku = _extract_store_specific_sku(s_id, norm_ex, raw_sku="")
+    ca_sku = _extract_store_specific_sku(s_id, norm_ca, raw_sku=cand_sku)
+    if ex_sku and ca_sku and ex_sku == ca_sku:
+        return True
+    clean_cand_sku = str(cand_sku or "").strip().lower().rstrip("p")
+    if ex_sku and clean_cand_sku and ex_sku.rstrip("p") == clean_cand_sku:
+        return True
+    return False
 
 
 @dataclass
@@ -467,6 +541,7 @@ def _enrich_raw_listing(
     entity_ref = row if isinstance(row, StoreListing) else None
     sku_val = str(getattr(row, "store_sku", "") or "").strip()
     existing_canon = getattr(row, "canonical_product_id", None)
+    row_last_seen = _to_naive_utc(getattr(row, "last_seen_at", None))
 
     return _EnrichedListing(
         entity=entity_ref,
@@ -493,6 +568,7 @@ def _enrich_raw_listing(
         store_parent_id=store_parent_id,
         model_core_key=model_core_key,
         is_incomplete_spec=incomplete_spec,
+        last_seen_at=row_last_seen,
     )
 
 
@@ -764,12 +840,27 @@ def _cluster_remaining_listings(
     return (clusters, outliers_discarded)
 
 
-def _offer_preference_sort_key(item: _EnrichedListing) -> Tuple[Any, ...]:
-    """Orden determinístico por tienda: menor precio activo, imagen HTTPS válida, título completo, URL más limpia."""
+def _offer_preference_sort_key(
+    item: _EnrichedListing,
+    newest_ts: Optional[datetime] = None,
+) -> Tuple[Any, ...]:
+    """Orden determinístico por tienda: prioriza frescura reciente, luego menor precio activo e imagen HTTPS válida."""
+    is_stale = (
+        1
+        if (
+            newest_ts is not None
+            and item.last_seen_at is not None
+            and (newest_ts - item.last_seen_at) > timedelta(hours=2)
+        )
+        else 0
+    )
     has_https_img = bool(item.image_url and is_valid_product_image_url(item.image_url))
     has_query = 1 if "?" in item.offer_url else 0
+    ts_order = -(item.last_seen_at.timestamp()) if item.last_seen_at is not None else 0.0
     return (
+        is_stale,
         item.price,
+        ts_order,
         0 if has_https_img else 1,
         0 if not item.is_incomplete_spec else 1,
         has_query,
@@ -780,14 +871,16 @@ def _offer_preference_sort_key(item: _EnrichedListing) -> Tuple[Any, ...]:
 
 
 def _consolidate_cluster_offers(members: Sequence[_EnrichedListing]) -> List[_EnrichedListing]:
-    """Consolida como máximo 1 oferta activa por tienda manteniendo el menor precio 1P disponible."""
+    """Consolida como máximo 1 oferta activa por tienda manteniendo el registro más fresco y de menor precio 1P."""
     by_store: Dict[str, List[_EnrichedListing]] = {}
     for m in members:
         by_store.setdefault(m.store, []).append(m)
 
     consolidated: List[_EnrichedListing] = []
     for store_items in by_store.values():
-        store_items.sort(key=_offer_preference_sort_key)
+        ts_vals = [x.last_seen_at for x in store_items if x.last_seen_at is not None]
+        newest_ts = max(ts_vals) if ts_vals else None
+        store_items.sort(key=lambda x: _offer_preference_sort_key(x, newest_ts=newest_ts))
         consolidated.append(store_items[0])
 
     consolidated.sort(key=lambda x: (x.price, x.store))
@@ -1098,9 +1191,46 @@ async def promote_store_listings(
 
     for prod_id, paired_list in matched_by_base_prod.items():
         base_prod = products_by_id[prod_id]
-        # Si hay varios colores en la misma tienda para el mismo prod_*, elegir el menor precio activo
-        best_by_store: Dict[str, Tuple[_EnrichedListing, str]] = {}
+        existing_offers_map: Dict[str, StoreOfferEntity] = {
+            off.store_id.lower(): off for off in (base_prod.store_offers or [])
+        }
+        all_offer_prices_ref = [
+            float(off.price)
+            for off in existing_offers_map.values()
+            if off.price and float(off.price) > 0
+        ]
+        ref_med = (
+            float(statistics.median(all_offer_prices_ref))
+            if all_offer_prices_ref
+            else float(base_prod.best_price or 0.0)
+        )
+
+        # Seleccionar el mejor candidato por tienda protegiendo:
+        # 1) Que una URL/SKU marcada in_stock=False por Fase 1 en el mismo día/corte NO se reactive (otra URL/color sí se acepta).
+        # 2) Que un store_listing más antiguo nunca pise un precio más reciente ya verificado en Fase 1.
+        candidates_by_store: Dict[str, List[Tuple[_EnrichedListing, str]]] = {}
         for cand, reason in paired_list:
+            existing_off = existing_offers_map.get(cand.store)
+            is_existing_oos = (
+                existing_off is not None
+                and (
+                    float(existing_off.price or 0.0) <= 0.0
+                    or getattr(existing_off, "in_stock", True) is False
+                )
+            )
+            if is_existing_oos and _is_same_peru_day_or_recent_cut(
+                existing_off.last_scraped_at, now_dt, t_peru
+            ):
+                if _is_same_offer_url_or_sku(
+                    cand.store,
+                    existing_off.offer_url or "",
+                    cand.offer_url,
+                    cand.store_sku,
+                ):
+                    if not dry_run and cand.entity is not None:
+                        cand.entity.in_stock = False
+                    continue
+
             if not dry_run and cand.entity is not None:
                 cand.entity.canonical_product_id = prod_id
                 cand.entity.category = cand.effective_category
@@ -1124,26 +1254,27 @@ async def promote_store_listings(
                 linked_existing=1,
             )
 
-            prev_pair = best_by_store.get(cand.store)
-            if prev_pair is None or _offer_preference_sort_key(cand) < _offer_preference_sort_key(prev_pair[0]):
-                best_by_store[cand.store] = (cand, reason)
+            if (
+                existing_off is not None
+                and not is_existing_oos
+                and float(existing_off.price or 0.0) > 0.0
+            ):
+                existing_ts = _to_naive_utc(existing_off.last_scraped_at)
+                cand_ts = _to_naive_utc(cand.last_seen_at)
+                if existing_ts is not None and cand_ts is not None and cand_ts < existing_ts:
+                    continue
+
+            candidates_by_store.setdefault(cand.store, []).append((cand, reason))
+
+        best_by_store: Dict[str, Tuple[_EnrichedListing, str]] = {}
+        for store_id, pairs in candidates_by_store.items():
+            ts_vals = [pr[0].last_seen_at for pr in pairs if pr[0].last_seen_at is not None]
+            newest_ts = max(ts_vals) if ts_vals else None
+            pairs.sort(key=lambda pr: _offer_preference_sort_key(pr[0], newest_ts=newest_ts))
+            best_by_store[store_id] = pairs[0]
 
         if dry_run:
             continue
-
-        existing_offers_map: Dict[str, StoreOfferEntity] = {
-            off.store_id.lower(): off for off in (base_prod.store_offers or [])
-        }
-        all_offer_prices_ref = [
-            float(off.price)
-            for off in existing_offers_map.values()
-            if off.price and float(off.price) > 0
-        ]
-        ref_med = (
-            float(statistics.median(all_offer_prices_ref))
-            if all_offer_prices_ref
-            else float(base_prod.best_price or 0.0)
-        )
 
         offers_changed = False
         for store_id, (cand, match_reason) in best_by_store.items():
@@ -1159,14 +1290,18 @@ async def promote_store_listings(
                     and cand.price >= float(existing_off.price)
                 ):
                     continue
+                is_existing_oos = float(existing_off.price or 0.0) <= 0.0 or getattr(existing_off, "in_stock", True) is False
                 if (
-                    float(existing_off.price or 0.0) <= 0.0
+                    is_existing_oos
                     or abs(float(existing_off.price) - cand.price) >= 0.01
+                    or (existing_off.offer_url or "") != cand.offer_url[:600]
                 ):
                     existing_off.price = cand.price
                     existing_off.original_price = cand.original_price
                     existing_off.offer_url = cand.offer_url[:600]
-                    existing_off.last_scraped_at = now_dt
+                    existing_off.last_scraped_at = cand.last_seen_at or now_dt
+                    if hasattr(existing_off, "in_stock"):
+                        setattr(existing_off, "in_stock", True)
                     summary.existing_offers_upserted += 1
                     offers_changed = True
             else:
@@ -1178,7 +1313,7 @@ async def promote_store_listings(
                     original_price=cand.original_price,
                     offer_url=cand.offer_url[:600],
                     is_best_price=False,
-                    last_scraped_at=now_dt,
+                    last_scraped_at=cand.last_seen_at or now_dt,
                 )
                 session.add(new_off)
                 existing_offers_map[store_id] = new_off

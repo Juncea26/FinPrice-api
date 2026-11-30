@@ -4541,6 +4541,558 @@ def test_identity_mismatch_logs_at_debug_not_warning(caplog):
     )
 
 
+@pytest.mark.asyncio
+async def test_ripley_pronto_disponible_variants_and_no_reactivation(tmp_path):
+    """
+    Bug #1: Verifica que:
+    - Tarjetas y PDPs de Ripley con "Pronto disponible" / isOutOfStock=True / buyable=False / stock=0
+      en todos sus colores se rechazan.
+    - Si un color está agotado pero OTRO color/variante tiene stock comprable, SÍ se acepta usando
+      el SKU y URL del color disponible.
+    - `catalog_promoter` NO reactiva una URL/SKU de Ripley ya marcada `in_stock=False` (`price=0.0`)
+      en Fase 1 del mismo día, pero SÍ acepta otra URL/color distinto con stock real.
+    """
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.orm import selectinload
+
+    from app.collectors.catalog_promoter import promote_store_listings
+    from app.collectors.category_crawler import parse_category_listing_page
+    from app.collectors.category_registry import get_category_spec
+    from app.collectors.orchestrator import get_today_peru, utc_now
+    from app.collectors.parsers.ripley import parse_ripley
+    from app.core.database import Base
+    from app.models.entities import ProductEntity, StoreListing, StoreOfferEntity
+
+    # 1A. PDP con todos los colores "Pronto disponible" / agotados -> None
+    pdp_all_oos = """
+    <html>
+      <body><h1>SAMSUNG CELULAR GALAXY A57 5G</h1><span>Pronto disponible</span></body>
+      <script id="__NEXT_DATA__" type="application/json">
+      {"props":{"pageProps":{"detailProps":{"data":{"product":{
+        "name":"SAMSUNG CELULAR GALAXY A57 5G 256GB",
+        "brand":"Samsung",
+        "partNumber":"2065374062748P",
+        "inStock":true,
+        "SKUs":[
+          {"partNumber":"2065374062748P","isOutOfStock":true,"buyable":false,"stock":0,"statusUI":"Pronto disponible","prices":{"offerPrice":1799,"listPrice":2099}},
+          {"partNumber":"2065374062749P","isUnavailable":true,"buyable":false,"stock":0,"availabilityText":"Agotado","prices":{"offerPrice":1799,"listPrice":2099}}
+        ]
+      }}}}}}
+      </script>
+    </html>
+    """
+    assert (
+        parse_ripley(
+            pdp_all_oos,
+            "https://simple.ripley.com.pe/samsung-celular-galaxy-a57-5g-256gb-2065374062748p",
+        )
+        is None
+    )
+
+    # 1B. PDP con color default agotado ("Pronto disponible") y OTRO color en stock -> acepta el disponible
+    pdp_alt_color_ok = """
+    <html>
+      <body><h1>SAMSUNG CELULAR GALAXY S26 512GB</h1><span>Pronto disponible</span></body>
+      <script id="__NEXT_DATA__" type="application/json">
+      {"props":{"pageProps":{"detailProps":{"data":{"product":{
+        "name":"SAMSUNG CELULAR GALAXY S26 5G 512GB",
+        "brand":"Samsung",
+        "partNumber":"2065370289101P",
+        "isOutOfStock":true,
+        "availabilityText":"Pronto disponible",
+        "SKUs":[
+          {"partNumber":"2065370289101P","isOutOfStock":true,"buyable":false,"stock":0,"statusUI":"Pronto disponible","prices":{"offerPrice":3499,"listPrice":3999}},
+          {"partNumber":"2065370289102P","isOutOfStock":false,"buyable":true,"stock":6,"prices":{"cardPrice":3399,"offerPrice":3499,"listPrice":3999}}
+        ]
+      }}}}}}
+      </script>
+    </html>
+    """
+    parsed_pdp_ok = parse_ripley(
+        pdp_alt_color_ok,
+        "https://simple.ripley.com.pe/samsung-celular-galaxy-s26-5g-512gb-2065370289101p",
+    )
+    assert parsed_pdp_ok is not None
+    assert parsed_pdp_ok["price"] == 3399.0
+    assert parsed_pdp_ok["in_stock"] is True
+    assert parsed_pdp_ok["offer_url"].endswith("-2065370289102p")
+
+    # 1C. Tarjeta de categoría __NEXT_DATA__: 1 producto totalmente agotado + 1 con color alterno en stock
+    cat_payload = {
+        "props": {
+            "pageProps": {
+                "findabilityProps": {
+                    "data": {
+                        "products": [
+                            {
+                                "sku": "2065374062748",
+                                "parentProductID": "2065374062748P",
+                                "name": "Celular Samsung Galaxy A57 5G 256GB 8GB",
+                                "brand": "SAMSUNG",
+                                "priceNumber": 1799,
+                                "masterPriceNumber": 2099,
+                                "inStock": True,
+                                "seller": "RIPLEY",
+                                "images": ["https://rimage.ripley.com.pe/home.ripley/Attachment/WOP/1/2065374062748/full.webp"],
+                                "variants": [
+                                    {"partNumber": "2065374062748P", "isOutOfStock": True, "buyable": False, "stock": 0, "statusUI": "Pronto disponible"}
+                                ],
+                            },
+                            {
+                                "sku": "2065370289101",
+                                "parentProductID": "2065370289101P",
+                                "name": "Celular Samsung Galaxy S26 5G 512GB 12GB",
+                                "brand": "SAMSUNG",
+                                "priceNumber": 3499,
+                                "masterPriceNumber": 3999,
+                                "inStock": True,
+                                "availabilityText": "Pronto disponible",
+                                "seller": "RIPLEY",
+                                "images": ["https://rimage.ripley.com.pe/home.ripley/Attachment/WOP/1/2065370289102/full.webp"],
+                                "colors": [
+                                    {"partNumber": "2065370289101P", "isUnavailable": True, "buyable": False, "stock": 0, "availabilityText": "Pronto disponible"},
+                                    {"partNumber": "2065370289102P", "isOutOfStock": False, "buyable": True, "stock": 4, "priceNumber": 3399, "masterPriceNumber": 3999},
+                                ],
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    cat_html = f'<html><script id="__NEXT_DATA__" type="application/json">{json.dumps(cat_payload)}</script></html>'
+    parsed_cat = parse_category_listing_page(
+        store="ripley",
+        html_or_json=cat_html,
+        page_url="https://simple.ripley.com.pe/tecnologia/celulares?s=mdco",
+        category_spec=get_category_spec("celulares"),
+    )
+    assert len(parsed_cat.listings) == 2
+    by_title = {it.title: it for it in parsed_cat.listings}
+    a57_it = next(v for k, v in by_title.items() if "a57" in k.lower())
+    s26_it = next(v for k, v in by_title.items() if "s26" in k.lower())
+    assert a57_it.in_stock is False
+    assert s26_it.in_stock is True
+    assert s26_it.store_sku == "2065370289102P"
+    assert s26_it.url.endswith("-2065370289102p")
+    assert s26_it.price == 3399.0
+
+    # 1D. catalog_promoter NO reactiva misma URL/SKU OOS de Fase 1, pero SÍ acepta color/URL alterno en stock
+    db_file = tmp_path / "ripley_no_reactivation.db"
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", echo=False)
+    SessionMaker = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    now_dt = utc_now()
+    oos_url = "https://simple.ripley.com.pe/samsung-galaxy-a57-5g-256gb-negro-2065374062748p"
+    alt_url = "https://simple.ripley.com.pe/samsung-galaxy-a57-5g-256gb-plata-2065374062749p"
+
+    async with SessionMaker() as session:
+        prod = ProductEntity(
+            id="prod_test_a57_rip",
+            title="Samsung Galaxy A57 5G 256GB 8GB RAM",
+            category="Smartphones",
+            brand="Samsung",
+            best_price=1899.0,
+            original_price=2099.0,
+            best_store_name="Falabella",
+            best_store_url="https://www.falabella.com.pe/falabella-pe/product/800/a57/800",
+            discount_percentage=10,
+            available_stores_count=1,
+            image_url="https://media.falabella.com.pe/a57.jpg",
+            tech_specs_json=json.dumps({"Marca": "Samsung", "Almacenamiento": "256 GB", "Memoria RAM": "8 GB"}),
+        )
+        session.add(prod)
+        await session.flush()
+        session.add_all([
+            StoreOfferEntity(
+                product_id=prod.id,
+                store_id="falabella",
+                store_name="Falabella",
+                price=1899.0,
+                original_price=2099.0,
+                offer_url="https://www.falabella.com.pe/falabella-pe/product/800/a57/800",
+                is_best_price=True,
+                last_scraped_at=now_dt,
+            ),
+            StoreOfferEntity(
+                product_id=prod.id,
+                store_id="ripley",
+                store_name="Ripley",
+                price=0.0,  # Marcada sin stock por Fase 1 en este corte
+                original_price=2099.0,
+                offer_url=oos_url,
+                is_best_price=False,
+                last_scraped_at=now_dt,
+            ),
+            StoreListing(
+                store="ripley",
+                store_sku="2065374062748P",
+                category="celulares",
+                title="Celular Samsung Galaxy A57 5G 256GB 8GB Negro",
+                brand="Samsung",
+                price=1699.0,
+                original_price=2099.0,
+                url=oos_url,
+                image_url="https://rimage.ripley.com.pe/a57-negro.jpg",
+                in_stock=True,
+            ),
+        ])
+        await session.commit()
+
+        await promote_store_listings(session=session, dry_run=False, today_peru=get_today_peru())
+
+        reloaded_prod = (
+            await session.execute(
+                select(ProductEntity)
+                .options(selectinload(ProductEntity.store_offers))
+                .where(ProductEntity.id == prod.id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        rip_off = next(o for o in reloaded_prod.store_offers if o.store_id == "ripley")
+        assert rip_off.price == 0.0  # No reactivada
+
+        # Ahora aparece OTRO color/URL del mismo producto con stock real -> sí reemplaza a la agotada
+        session.add(
+            StoreListing(
+                store="ripley",
+                store_sku="2065374062749P",
+                category="celulares",
+                title="Celular Samsung Galaxy A57 5G 256GB 8GB Plata",
+                brand="Samsung",
+                price=1749.0,
+                original_price=2099.0,
+                url=alt_url,
+                image_url="https://rimage.ripley.com.pe/a57-plata.jpg",
+                in_stock=True,
+            )
+        )
+        await session.commit()
+
+        await promote_store_listings(session=session, dry_run=False, today_peru=get_today_peru())
+        reloaded_prod2 = (
+            await session.execute(
+                select(ProductEntity)
+                .options(selectinload(ProductEntity.store_offers))
+                .where(ProductEntity.id == prod.id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        rip_off2 = next(o for o in reloaded_prod2.store_offers if o.store_id == "ripley")
+        assert rip_off2.price == 1749.0
+        assert rip_off2.offer_url == alt_url
+        assert reloaded_prod2.best_price == 1749.0
+        assert reloaded_prod2.available_stores_count == 2
+
+    await test_engine.dispose()
+
+
+def test_color_stripper_compound_modifiers_and_lite_preservation():
+    """
+    Bug #3: Verifica limpieza de modificadores de color compuestos y huérfanos ("Light Green", "Light" final,
+    "Dark", "Deep", "Misty", "Velvet", "Sprout", "Meteor", "Stellar", "Sunrise", "Sunset", "Midnight",
+    "Space", "Sky", "Ice", "Awesome", "Phantom", "Mystic", "Pearl", "Pastel") preservando intacto "Lite".
+    """
+    from app.collectors.color_stripper import strip_color_tokens
+    from app.collectors.tech_normalizer import build_canonical_product_signature
+
+    assert strip_color_tokens("SAMSUNG Galaxy S26 Fe 128 GB Light Green") == "SAMSUNG Galaxy S26 Fe 128 GB"
+    assert strip_color_tokens("Samsung Galaxy S26 Fe 128 GB Light") == "Samsung Galaxy S26 Fe 128 GB"
+    assert (
+        build_canonical_product_signature("SAMSUNG Galaxy S26 Fe 128 GB Light Green", brand="Samsung", category="celulares")
+        == build_canonical_product_signature("Samsung Galaxy S26 FE 128 GB", brand="Samsung", category="celulares")
+        == build_canonical_product_signature("Samsung Galaxy S26 Fe 128 GB Light", brand="Samsung", category="celulares")
+    )
+
+    for modifier in (
+        "Light", "Dark", "Deep", "Misty", "Velvet", "Sprout", "Meteor",
+        "Stellar", "Sunrise", "Sunset", "Midnight", "Space", "Sky", "Ice",
+        "Awesome", "Phantom", "Mystic", "Pearl", "Pastel",
+    ):
+        assert strip_color_tokens(f"Samsung Galaxy S26 FE 128GB {modifier} Green") == "Samsung Galaxy S26 FE 128GB"
+        assert strip_color_tokens(f"Samsung Galaxy S26 FE 128GB {modifier}") == "Samsung Galaxy S26 FE 128GB"
+
+    # REGLA ESTRICTA: NUNCA eliminar "Lite"
+    assert strip_color_tokens("Honor Magic 8 Lite") == "Honor Magic 8 Lite"
+    assert strip_color_tokens("Honor Magic 8 Lite 256GB") == "Honor Magic 8 Lite 256GB"
+    assert strip_color_tokens("Samsung Galaxy Tab S10 Lite 128GB Misty Blue") == "Samsung Galaxy Tab S10 Lite 128GB"
+
+
+@pytest.mark.asyncio
+async def test_crawl_deactivates_stale_listings_and_promoter_respects_phase1_freshness(tmp_path):
+    """
+    Bugs #2 y #4:
+    - `crawl_categories` marca `in_stock=False` los listings anteriores de `(store, category)` no vistos
+      en el último barrido exitoso (>= 1 ítem), sin desactivar si la descarga falló ni romper pares multi-fuente.
+    - `catalog_promoter` NO sobrescribe un precio más reciente verificado en Fase 1 con un `store_listing` antiguo.
+    """
+    from datetime import timedelta
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.orm import selectinload
+
+    from app.collectors.catalog_promoter import promote_store_listings
+    from app.collectors.category_crawler import crawl_categories
+    from app.collectors.orchestrator import get_today_peru, utc_now
+    from app.core.database import Base
+    from app.models.entities import ProductEntity, StoreListing, StoreOfferEntity
+
+    db_file = tmp_path / "freshness_priority.db"
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", echo=False)
+    SessionMaker = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    now_dt = utc_now()
+    old_dt = now_dt - timedelta(hours=8)
+
+    async with SessionMaker() as session:
+        # 1. Seed `store_listings`: dos en wong/laptops (uno desaparecerá del crawl -> stale)
+        #    y uno en efe/celulares (de categoría fallida -> NO debe desactivarse)
+        session.add_all([
+            StoreListing(
+                store="wong",
+                store_sku="W_ACTIVE_1",
+                category="laptops",
+                title="Laptop Lenovo IdeaPad 5 16GB 512GB",
+                brand="Lenovo",
+                price=2499.0,
+                original_price=2899.0,
+                url="https://www.wong.pe/laptop-lenovo-ideapad-5-1001/p",
+                image_url="https://wongfood.vtexassets.com/ideapad5.jpg",
+                in_stock=True,
+                last_seen_at=old_dt,
+            ),
+            StoreListing(
+                store="wong",
+                store_sku="W_STALE_2",
+                category="laptops",
+                title="Laptop Asus Vivobook Go 15 8GB 256GB",
+                brand="Asus",
+                price=1399.0,
+                original_price=1699.0,
+                url="https://www.wong.pe/laptop-asus-vivobook-go-9999/p",
+                image_url="https://wongfood.vtexassets.com/vivobook.jpg",
+                in_stock=True,
+                last_seen_at=old_dt,
+            ),
+            StoreListing(
+                store="efe",
+                store_sku="E_KEEP_1",
+                category="laptops",
+                title="Laptop HP 15 Ryzen 5 16GB 512GB",
+                brand="HP",
+                price=2199.0,
+                original_price=2499.0,
+                url="https://www.efe.com.pe/laptop-hp-15-ryzen-5.html",
+                image_url="https://www.efe.com.pe/media/hp15.jpg",
+                in_stock=True,
+                last_seen_at=old_dt,
+            ),
+        ])
+        await session.commit()
+
+    wong_json = json.dumps([
+        {
+            "productId": "W_ACTIVE_1",
+            "productName": "Laptop Lenovo IdeaPad 5 16GB 512GB",
+            "brand": "Lenovo",
+            "linkText": "laptop-lenovo-ideapad-5-1001",
+            "items": [
+                {
+                    "itemId": "W_ACTIVE_1",
+                    "images": [{"imageUrl": "https://wongfood.vtexassets.com/ideapad5.jpg"}],
+                    "sellers": [
+                        {
+                            "sellerId": "1",
+                            "sellerName": "Wong",
+                            "commertialOffer": {"Price": 2499.0, "ListPrice": 2899.0, "AvailableQuantity": 4, "IsAvailable": True},
+                        }
+                    ],
+                }
+            ],
+        }
+    ])
+
+    async def fake_fetch(url: str):
+        if "wong.pe" in url:
+            if "_from=0" in url or "_from=0" in url:
+                return wong_json
+            return "[]"
+        # Para Efe simulamos fallo de red/vacío en p.1 -> NO debe desactivar listings previos de Efe
+        return ""
+
+    crawl_sum = await crawl_categories(
+        stores=["wong", "efe"],
+        categories=["laptops"],
+        max_pages=1,
+        dry_run=False,
+        session_factory=SessionMaker,
+        fetch_fn=fake_fetch,
+    )
+    assert crawl_sum.deactivated_stale == 1
+
+    async with SessionMaker() as session:
+        rows = {
+            r.store_sku: r
+            for r in (await session.execute(select(StoreListing))).scalars().all()
+        }
+        assert rows["W_ACTIVE_1"].in_stock is True
+        assert rows["W_STALE_2"].in_stock is False  # Marcado inactivo tras desaparecer del crawl
+        assert rows["E_KEEP_1"].in_stock is True    # Conservado porque el crawl de Efe falló
+
+        # 2. En catalog_promoter: Efe en prod_a37 ya actualizado en Fase 1 a S/ 1,899 (hace 5 min)
+        #    y un StoreListing viejo de Efe a S/ 1,499 (hace 8 horas) NO debe pisarlo.
+        prod_a37 = ProductEntity(
+            id="prod_test_a37",
+            title="Samsung Galaxy A37 5G 256GB 8GB RAM",
+            category="Smartphones",
+            brand="Samsung",
+            best_price=1899.0,
+            original_price=2199.0,
+            best_store_name="Tiendas Efe",
+            best_store_url="https://www.efe.com.pe/samsung-galaxy-a37-5g.html",
+            discount_percentage=14,
+            available_stores_count=1,
+            image_url="https://www.efe.com.pe/media/a37.jpg",
+            tech_specs_json=json.dumps({"Marca": "Samsung", "Almacenamiento": "256 GB", "Memoria RAM": "8 GB"}),
+        )
+        session.add(prod_a37)
+        await session.flush()
+        session.add_all([
+            StoreOfferEntity(
+                product_id=prod_a37.id,
+                store_id="efe",
+                store_name="Tiendas Efe",
+                price=1899.0,
+                original_price=2199.0,
+                offer_url="https://www.efe.com.pe/samsung-galaxy-a37-5g.html",
+                is_best_price=True,
+                last_scraped_at=now_dt - timedelta(minutes=5),
+            ),
+            StoreListing(
+                store="efe",
+                store_sku="EFE_A37_OLD",
+                category="celulares",
+                title="Samsung Galaxy A37 5G 256GB 8GB RAM",
+                brand="Samsung",
+                price=1499.0,
+                original_price=1999.0,
+                url="https://www.efe.com.pe/samsung-galaxy-a37-5g.html",
+                image_url="https://www.efe.com.pe/media/a37.jpg",
+                in_stock=True,
+                last_seen_at=old_dt,
+            ),
+        ])
+        await session.commit()
+
+        await promote_store_listings(session=session, dry_run=False, today_peru=get_today_peru())
+        p_after = (
+            await session.execute(
+                select(ProductEntity)
+                .options(selectinload(ProductEntity.store_offers))
+                .where(ProductEntity.id == prod_a37.id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        assert p_after.best_price == 1899.0
+        assert next(o for o in p_after.store_offers if o.store_id == "efe").price == 1899.0
+
+    await test_engine.dispose()
+
+
+def test_vtex_linktext_urls_and_strict_1p_availability():
+    """
+    Bug #4: Verifica que Wong/Metro siempre construyan la URL usando el `linkText` exacto
+    (`https://www.wong.pe/{linkText}/p` o `https://www.metro.pe/{linkText}/p`) y rechacen
+    ítems sin disponibilidad real 1P (`IsAvailable != True` o `AvailableQuantity <= 0`).
+    """
+    from app.collectors.category_crawler import parse_category_listing_page
+    from app.collectors.category_registry import get_category_spec
+    from app.collectors.parsers.vtex_cencosud import parse_vtex_api_item
+
+    wong_item_ok = {
+        "productId": "90101",
+        "productName": "Celular Xiaomi Redmi A7 Pro 128GB 4GB RAM",
+        "brand": "Xiaomi",
+        "linkText": "celular-xiaomi-redmi-a7-pro-128gb-negro-90101",
+        "link": "https://wongfood.vtexcommercestable.com.br/url-interna-vieja/p",
+        "items": [
+            {
+                "itemId": "9010101",
+                "images": [{"imageUrl": "https://wongfood.vtexassets.com/arquivos/ids/90101/redmi-a7-pro.jpg"}],
+                "sellers": [
+                    {
+                        "sellerId": "1",
+                        "sellerName": "Wong",
+                        "commertialOffer": {
+                            "Price": 499.0,
+                            "ListPrice": 649.0,
+                            "AvailableQuantity": 5,
+                            "IsAvailable": True,
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    parsed_api = parse_vtex_api_item(
+        wong_item_ok,
+        default_url="https://www.wong.pe/api/catalog_system/pub/products/search/celulares",
+    )
+    assert parsed_api is not None
+    assert parsed_api["offer_url"] == "https://www.wong.pe/celular-xiaomi-redmi-a7-pro-128gb-negro-90101/p"
+    assert parsed_api["price"] == 499.0
+
+    # Sin IsAvailable=True -> rechazado en parse_vtex_api_item
+    wong_not_avail = json.loads(json.dumps(wong_item_ok))
+    wong_not_avail["items"][0]["sellers"][0]["commertialOffer"]["IsAvailable"] = False
+    assert (
+        parse_vtex_api_item(
+            wong_not_avail,
+            default_url="https://www.wong.pe/api/catalog_system/pub/products/search/celulares",
+        )
+        is None
+    )
+
+    # En category_crawler para Metro/Wong: usa linkText exacto y rechaza IsAvailable=False o Qty=0
+    metro_payload = [
+        {
+            "productId": "5501",
+            "productName": "Celular Xiaomi Redmi A7 Pro 128GB 4GB RAM",
+            "brand": "Xiaomi",
+            "linkText": "celular-xiaomi-redmi-a7-pro-5501",
+            "link": "https://www.metro.pe/otro-slug-obsoleto/p",
+            "items": [
+                {
+                    "itemId": "550101",
+                    "images": [{"imageUrl": "https://metroio.vtexassets.com/arquivos/ids/5501/redmi.jpg"}],
+                    "sellers": [
+                        {
+                            "sellerId": "1",
+                            "sellerName": "Metro",
+                            "commertialOffer": {"Price": 489.0, "ListPrice": 599.0, "AvailableQuantity": 3, "IsAvailable": True},
+                        }
+                    ],
+                }
+            ],
+        },
+        wong_not_avail,
+    ]
+    parsed_cat = parse_category_listing_page(
+        store="metro",
+        html_or_json=json.dumps(metro_payload),
+        page_url="https://www.metro.pe/api/catalog_system/pub/products/search/tecnologia/telefonia/celulares",
+        category_spec=get_category_spec("celulares"),
+    )
+    assert len(parsed_cat.listings) == 1
+    assert parsed_cat.listings[0].url == "https://www.metro.pe/celular-xiaomi-redmi-a7-pro-5501/p"
+
+
+
 
 
 

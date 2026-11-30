@@ -44,18 +44,23 @@ def clean_number(val: Any) -> Optional[float]:
         return None
 
 
-FORBIDDEN_ERROR_PHRASES_RIPLEY = (
+HARD_ERROR_PHRASES_RIPLEY = (
     "¡uy! no hemos encontrado resultados",
     "no hemos encontrado resultados para tu búsqueda",
     "ups! 404",
     "la página que buscas ya no existe",
-    "producto que buscas ya no está disponible",
     "no encontramos resultados",
+)
+
+OOS_VISIBLE_PHRASES_RIPLEY = (
+    "producto que buscas ya no está disponible",
     "producto sin stock",
     "pronto disponible",
     "sin stock disponible",
     "producto agotado",
 )
+
+FORBIDDEN_ERROR_PHRASES_RIPLEY = HARD_ERROR_PHRASES_RIPLEY + OOS_VISIBLE_PHRASES_RIPLEY
 
 
 def _extract_url_sku_token(offer_url: str) -> str:
@@ -84,12 +89,62 @@ def _sku_matches_url(sku_node: Dict[str, Any], url_sku: str) -> bool:
     return False
 
 
-def _is_ripley_node_in_stock(node: Any, _depth: int = 0) -> Optional[bool]:
-    """
-    Evalúa los campos reales de disponibilidad/stock en nodos JSON de Ripley
-    (__NEXT_DATA__, __PRELOADED_STATE__, SKUs y parentpricestock).
-    Retorna False si está explícitamente agotado, True si está disponible, o None si no hay campos de stock.
-    """
+_RIPLEY_VARIANT_KEYS: Tuple[str, ...] = (
+    "SKUs",
+    "skus",
+    "sKUs",
+    "variants",
+    "colors",
+    "colorVariants",
+    "swatches",
+    "items",
+)
+
+_RIPLEY_OOS_STR_MARKERS: Tuple[str, ...] = (
+    "outofstock",
+    "out_of_stock",
+    "soldout",
+    "discontinued",
+    "unavailable",
+    "sin stock",
+    "agotado",
+    "pronto disponible",
+    "no disponible",
+    "coming soon",
+    "proximamente",
+    "próximamente",
+)
+
+
+def _extract_ripley_variant_nodes(node: Any) -> List[Dict[str, Any]]:
+    """Extrae diccionarios hijos que representan variantes/colores/SKUs en JSON de Ripley."""
+    if not isinstance(node, dict):
+        return []
+    out: List[Dict[str, Any]] = []
+    seen_ids: Set[int] = set()
+    for var_key in _RIPLEY_VARIANT_KEYS:
+        var_list = node.get(var_key)
+        if isinstance(var_list, list):
+            for v in var_list:
+                if isinstance(v, dict) and id(v) not in seen_ids:
+                    seen_ids.add(id(v))
+                    out.append(v)
+    return out
+
+
+def _flatten_badge_text(badge: Any) -> str:
+    if isinstance(badge, str):
+        return badge
+    if isinstance(badge, dict):
+        return " ".join(
+            str(badge.get(k) or "")
+            for k in ("text", "label", "name", "title", "value", "type")
+        )
+    return str(badge or "")
+
+
+def _node_own_stock_state(node: Any, _depth: int = 0) -> Optional[bool]:
+    """Evalúa señales propias de stock de un nodo Ripley sin mezclar otras variantes hermanas."""
     if not isinstance(node, dict) or _depth > 3:
         return None
 
@@ -102,17 +157,40 @@ def _is_ripley_node_in_stock(node: Any, _depth: int = 0) -> Optional[bool]:
         "soldOut",
         "notBuyable",
         "notSelectable",
+        "comingSoon",
+        "isComingSoon",
+        "prontoDisponible",
     ):
-        if neg_bool_key in node and node[neg_bool_key] is True:
-            return False
+        if neg_bool_key in node:
+            val = node[neg_bool_key]
+            if val is True or (isinstance(val, str) and val.strip().lower() in {"true", "1", "yes"}):
+                return False
 
-    for pos_bool_key in ("buyable", "inStock", "in_stock", "isAvailable", "available", "active"):
+    for pos_bool_key in (
+        "buyable",
+        "inStock",
+        "in_stock",
+        "isAvailable",
+        "available",
+        "active",
+        "hasStock",
+        "canBuy",
+        "sellable",
+    ):
         if pos_bool_key in node:
             val = node[pos_bool_key]
             if val is False or (isinstance(val, str) and val.strip().lower() in {"false", "0", "no"}):
                 return False
 
-    for qty_key in ("stock", "quantity", "availableQuantity", "stockQuantity", "inventory", "availableStock"):
+    for qty_key in (
+        "stock",
+        "quantity",
+        "availableQuantity",
+        "stockQuantity",
+        "inventory",
+        "availableStock",
+        "stockLevel",
+    ):
         if qty_key in node and node[qty_key] is not None:
             q_val = node[qty_key]
             if isinstance(q_val, bool):
@@ -129,30 +207,30 @@ def _is_ripley_node_in_stock(node: Any, _depth: int = 0) -> Optional[bool]:
                 except (TypeError, ValueError):
                     pass
 
-    for avail_key in ("availability", "stockStatus", "status", "statusUI", "badgeText", "stockMessage", "availabilityText"):
+    for avail_key in (
+        "availability",
+        "stockStatus",
+        "status",
+        "statusUI",
+        "badgeText",
+        "stockMessage",
+        "availabilityText",
+        "label",
+        "message",
+        "state",
+        "deliveryMessage",
+        "ribbonText",
+    ):
         if avail_key in node and isinstance(node[avail_key], str):
             av_low = node[avail_key].strip().lower()
-            if any(
-                tok in av_low
-                for tok in (
-                    "outofstock",
-                    "out_of_stock",
-                    "soldout",
-                    "discontinued",
-                    "unavailable",
-                    "sin stock",
-                    "agotado",
-                    "pronto disponible",
-                    "no disponible",
-                )
-            ):
+            if any(tok in av_low for tok in _RIPLEY_OOS_STR_MARKERS):
                 return False
 
     for list_key in ("badges", "flags", "ribbons", "tags", "labels"):
         badge_vals = node.get(list_key)
         if isinstance(badge_vals, list):
-            joined_badges = " ".join(str(b) for b in badge_vals).lower()
-            if any(tok in joined_badges for tok in ("sin stock", "agotado", "pronto disponible", "no disponible", "outofstock")):
+            joined_badges = " ".join(_flatten_badge_text(b) for b in badge_vals).lower()
+            if any(tok in joined_badges for tok in _RIPLEY_OOS_STR_MARKERS):
                 return False
 
     if "parentpricestock" in node and isinstance(node["parentpricestock"], dict):
@@ -160,27 +238,33 @@ def _is_ripley_node_in_stock(node: Any, _depth: int = 0) -> Optional[bool]:
         if pps_state is False:
             return False
 
-    for var_key in ("variants", "skus"):
-        var_list = node.get(var_key)
-        if isinstance(var_list, list) and var_list and _depth < 2:
-            var_states = [
-                _is_ripley_node_in_stock(v, _depth + 1)
-                for v in var_list
-                if isinstance(v, dict)
-            ]
-            if var_states and all(vs is False for vs in var_states):
-                return False
-
     has_positive = False
     for neg_bool_key in ("isOutOfStock", "outOfStock", "isUnavailable", "unavailable"):
         if neg_bool_key in node and node[neg_bool_key] is False:
             has_positive = True
-    for pos_bool_key in ("buyable", "inStock", "in_stock", "isAvailable", "available"):
+    for pos_bool_key in (
+        "buyable",
+        "inStock",
+        "in_stock",
+        "isAvailable",
+        "available",
+        "hasStock",
+        "canBuy",
+        "sellable",
+    ):
         if pos_bool_key in node:
             val = node[pos_bool_key]
             if val is True or (isinstance(val, str) and val.strip().lower() in {"true", "1", "yes"}):
                 has_positive = True
-    for qty_key in ("stock", "quantity", "availableQuantity", "stockQuantity", "inventory", "availableStock"):
+    for qty_key in (
+        "stock",
+        "quantity",
+        "availableQuantity",
+        "stockQuantity",
+        "inventory",
+        "availableStock",
+        "stockLevel",
+    ):
         if qty_key in node and node[qty_key] is not None:
             q_val = node[qty_key]
             if isinstance(q_val, bool):
@@ -206,6 +290,168 @@ def _is_ripley_node_in_stock(node: Any, _depth: int = 0) -> Optional[bool]:
     if "parentpricestock" in node and isinstance(node["parentpricestock"], dict):
         return _is_ripley_node_in_stock(node["parentpricestock"], _depth + 1)
     return None
+
+
+def _is_ripley_node_in_stock(node: Any, _depth: int = 0) -> Optional[bool]:
+    """
+    Evalúa disponibilidad real en nodos JSON de Ripley respetando variantes/colores:
+    - Si existen variantes y todas están agotadas -> False.
+    - Si alguna variante/color tiene stock comprable explícito -> True.
+    """
+    if not isinstance(node, dict) or _depth > 3:
+        return None
+
+    if _depth < 2:
+        variants = _extract_ripley_variant_nodes(node)
+        if variants:
+            var_states = [_is_ripley_node_in_stock(v, _depth + 1) for v in variants]
+            if var_states and all(vs is False for vs in var_states):
+                return False
+            if any(vs is True for vs in var_states):
+                return True
+
+    return _node_own_stock_state(node, _depth)
+
+
+def _extract_variant_sku_value(node: Dict[str, Any]) -> str:
+    for k in ("partNumber", "sku", "id", "uniqueID", "skuId", "catalogEntryId"):
+        val = str(node.get(k) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _build_variant_url_from_base(
+    variant: Dict[str, Any],
+    base_url: str,
+    url_by_sku: Optional[Dict[str, str]] = None,
+    parent_name: str = "",
+) -> Tuple[str, str]:
+    """Construye `(variant_sku, variant_canonical_url)` para una variante comprable de Ripley."""
+    raw_sku = _extract_variant_sku_value(variant)
+    sku_map = url_by_sku or {}
+
+    raw_v_url = str(variant.get("url") or variant.get("href") or variant.get("link") or "").strip()
+    if raw_v_url:
+        full_u = urljoin(base_url, raw_v_url)
+        _, clean_u = canonicalize_store_url(full_u)
+        eff_u = clean_u or full_u
+        eff_sku = raw_sku or _extract_url_sku_token(eff_u).upper()
+        return (eff_sku, eff_u)
+
+    if raw_sku:
+        low_tok = raw_sku.lower()
+        for key_cand in (low_tok, low_tok.rstrip("p")):
+            if key_cand in sku_map:
+                return (raw_sku, sku_map[key_cand])
+
+        norm_tok = low_tok
+        if norm_tok.isdigit() and not norm_tok.startswith("pmp"):
+            norm_tok = f"{norm_tok}p"
+        if base_url:
+            base_clean = canonicalize_store_url(base_url)[1] or base_url
+            if re.search(r"-([0-9]+p?|[a-z0-9]+p)/?$", base_clean, flags=re.IGNORECASE):
+                swapped = re.sub(
+                    r"-([0-9]+p?|[a-z0-9]+p)/?$",
+                    f"-{norm_tok}",
+                    base_clean,
+                    flags=re.IGNORECASE,
+                )
+                return (raw_sku, canonicalize_store_url(swapped)[1] or swapped)
+
+        built = _build_ripley_item_url(
+            {"partNumber": raw_sku, "name": variant.get("name") or parent_name},
+            sku_map,
+            base_url,
+        )
+        return (raw_sku, built)
+
+    return ("", canonicalize_store_url(base_url)[1] or base_url)
+
+
+def _expand_leaf_variants(variants: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Aplana variantes anidadas (p. ej. `colors[i].skus`) preservando contexto del color padre."""
+    expanded: List[Dict[str, Any]] = []
+    for v in variants:
+        nested = _extract_ripley_variant_nodes(v)
+        if nested:
+            parent_own = _node_own_stock_state(v, 1)
+            for nv in nested:
+                if parent_own is False and _node_own_stock_state(nv, 2) is None:
+                    merged = dict(nv)
+                    merged.setdefault("isOutOfStock", True)
+                    expanded.append(merged)
+                else:
+                    expanded.append(nv)
+        else:
+            expanded.append(v)
+    return expanded
+
+
+def resolve_ripley_available_variant(
+    item: Dict[str, Any],
+    base_url: str,
+    url_by_sku: Optional[Dict[str, str]] = None,
+) -> Tuple[bool, Optional[str], str, Optional[float], Optional[float], bool]:
+    """
+    Evalúa variantes/colores disponibles de un ítem o PDP de Ripley.
+    Retorna `(is_in_stock, chosen_sku, effective_url, best_price, list_price, has_explicit_variant_stock)`.
+    - Si ninguna variante/color tiene stock comprable -> `(False, None, base_url, None, None, False)`.
+    - Si una variante/color tiene stock real -> la selecciona y construye su SKU y URL.
+    """
+    raw_variants = _extract_ripley_variant_nodes(item)
+    eff_base_url = canonicalize_store_url(base_url)[1] or base_url
+    if not raw_variants:
+        own_st = _node_own_stock_state(item, 0)
+        if own_st is False:
+            return (False, None, eff_base_url, None, None, False)
+        return (True, None, eff_base_url, None, None, False)
+
+    flat_variants = _expand_leaf_variants(raw_variants)
+    official_variants = [v for v in flat_variants if _is_ripley_search_item_official(v, "")]
+    if not official_variants:
+        return (False, None, eff_base_url, None, None, False)
+
+    parent_own = _node_own_stock_state(item, 0)
+    if parent_own is False:
+        buyable_variants = [v for v in official_variants if _is_ripley_node_in_stock(v, 1) is True]
+    else:
+        buyable_variants = [v for v in official_variants if _is_ripley_node_in_stock(v, 1) is not False]
+
+    if not buyable_variants:
+        return (False, None, eff_base_url, None, None, False)
+
+    url_sku = _extract_url_sku_token(eff_base_url)
+    url_matched = [v for v in buyable_variants if _sku_matches_url(v, url_sku)] if url_sku else []
+    candidate_pool = url_matched if url_matched else buyable_variants
+
+    best_var: Optional[Dict[str, Any]] = None
+    best_p_val: Optional[float] = None
+    best_l_val: Optional[float] = None
+    for v in candidate_pool:
+        v_best, v_list = _extract_ripley_search_item_prices(v)
+        if v_best is not None and (best_p_val is None or v_best < best_p_val):
+            best_var = v
+            best_p_val = v_best
+            best_l_val = v_list
+        elif best_var is None and _is_ripley_node_in_stock(v, 1) is True:
+            best_var = v
+
+    if best_var is None:
+        best_var = candidate_pool[0]
+
+    parent_name = str(item.get("name") or item.get("displayName") or "")
+    chosen_sku, eff_url = _build_variant_url_from_base(
+        best_var,
+        base_url=eff_base_url,
+        url_by_sku=url_by_sku,
+        parent_name=parent_name,
+    )
+    if not _is_ripley_search_item_official(best_var, eff_url):
+        return (False, None, eff_base_url, None, None, False)
+
+    has_explicit_var_stock = _is_ripley_node_in_stock(best_var, 1) is True
+    return (True, chosen_sku or None, eff_url, best_p_val, best_l_val, has_explicit_var_stock)
 
 
 def _extract_price_node_value(raw_node: Any) -> Optional[float]:
@@ -380,54 +626,80 @@ def _resolve_ripley_pricing_and_stock(
     html: str,
     soup: BeautifulSoup,
     ld_in_stock: Optional[bool],
-) -> Tuple[Optional[float], Optional[float], bool]:
+    page_has_oos_banner: bool = False,
+) -> Tuple[Optional[float], Optional[float], bool, str]:
     """
     Resuelve el precio activo (cardPrice/offerPrice) y el estado real de stock para la variante
-    de `offer_url`, priorizando los SKUs activos y precios vigentes sobre cachés agotadas.
+    de `offer_url`, buscando colores/variantes alternas comprables si la seleccionada está agotada.
     """
-    url_sku = _extract_url_sku_token(offer_url)
+    eff_offer_url = canonicalize_store_url(offer_url)[1] or offer_url
+    url_sku = _extract_url_sku_token(eff_offer_url)
 
-    # 1. Evaluar SKUs / variantes si existen en el JSON
-    raw_skus = prod.get("SKUs") or prod.get("skus") or prod.get("sKUs") or prod.get("variants") or []
+    # 1. Evaluar SKUs / variantes / colores si existen en el JSON
+    raw_skus = _extract_ripley_variant_nodes(prod)
     chosen_price_tuple: Optional[Tuple[Optional[float], Optional[float], Optional[float]]] = None
     sku_stock_signal: Optional[bool] = None
+    switched_to_available_variant = False
 
-    if isinstance(raw_skus, list) and raw_skus:
-        sku_dicts = [s for s in raw_skus if isinstance(s, dict)]
-        if sku_dicts:
-            url_matched_skus = [s for s in sku_dicts if _sku_matches_url(s, url_sku)] if url_sku else []
-            if url_matched_skus:
-                active_matched = [s for s in url_matched_skus if _is_ripley_node_in_stock(s) is not False]
-                if not active_matched:
-                    return (None, None, False)
+    if raw_skus:
+        flat_skus = _expand_leaf_variants(raw_skus)
+        sku_dicts = [s for s in flat_skus if _is_ripley_search_item_official(s, "")]
+        if not sku_dicts:
+            return (None, None, False, eff_offer_url)
+
+        url_matched_skus = [s for s in sku_dicts if _sku_matches_url(s, url_sku)] if url_sku else []
+        if url_matched_skus:
+            active_matched = [s for s in url_matched_skus if _is_ripley_node_in_stock(s, 1) is not False]
+            if active_matched:
                 target_skus = active_matched
             else:
-                active_skus = [s for s in sku_dicts if _is_ripley_node_in_stock(s) is not False]
-                if not active_skus:
-                    return (None, None, False)
-                target_skus = active_skus
+                # La variante de la URL actual está agotada: buscar si OTRO color/variante sí tiene stock real
+                alt_buyable = [s for s in sku_dicts if _is_ripley_node_in_stock(s, 1) is True]
+                if not alt_buyable:
+                    return (None, None, False, eff_offer_url)
+                target_skus = alt_buyable
+                switched_to_available_variant = True
+        else:
+            active_skus = [s for s in sku_dicts if _is_ripley_node_in_stock(s, 1) is not False]
+            if not active_skus:
+                return (None, None, False, eff_offer_url)
+            target_skus = active_skus
 
-            best_sku_p: Optional[float] = None
-            for s in target_skus:
-                p_dict = (
-                    s.get("prices")
-                    or s.get("price")
-                    or (s.get("parentpricestock") or {}).get("price")
-                    or s
-                )
-                rip_p, sale_p, orig_p = _extract_prices_from_dict(p_dict)
-                cands = [p for p in (rip_p, sale_p) if p is not None and p > 0]
-                if cands:
-                    cand_min = min(cands)
-                    if best_sku_p is None or cand_min < best_sku_p:
-                        best_sku_p = cand_min
-                        chosen_price_tuple = (rip_p, sale_p, orig_p)
-                        sku_stock_signal = _is_ripley_node_in_stock(s)
+        best_sku_p: Optional[float] = None
+        best_sku_node: Optional[Dict[str, Any]] = None
+        for s in target_skus:
+            p_dict = (
+                s.get("prices")
+                or s.get("price")
+                or (s.get("parentpricestock") or {}).get("price")
+                or s
+            )
+            rip_p, sale_p, orig_p = _extract_prices_from_dict(p_dict)
+            cands = [p for p in (rip_p, sale_p) if p is not None and p > 0]
+            if cands:
+                cand_min = min(cands)
+                if best_sku_p is None or cand_min < best_sku_p:
+                    best_sku_p = cand_min
+                    chosen_price_tuple = (rip_p, sale_p, orig_p)
+                    sku_stock_signal = _is_ripley_node_in_stock(s, 1)
+                    best_sku_node = s
+            elif best_sku_node is None and _is_ripley_node_in_stock(s, 1) is True:
+                sku_stock_signal = True
+                best_sku_node = s
+
+        if switched_to_available_variant and best_sku_node is not None:
+            _, alt_url = _build_variant_url_from_base(
+                best_sku_node,
+                base_url=eff_offer_url,
+                parent_name=str(prod.get("name") or ""),
+            )
+            if alt_url and not is_marketplace_url("ripley", alt_url):
+                eff_offer_url = alt_url
 
     # 2. Evaluar precios a nivel producto (priorizando `prod.prices` sobre caché `parentpricestock.price`)
-    prod_stock_signal = _is_ripley_node_in_stock(prod)
-    if prod_stock_signal is False:
-        return (None, None, False)
+    prod_own_state = _node_own_stock_state(prod, 0)
+    if prod_own_state is False and not (sku_stock_signal is True):
+        return (None, None, False, eff_offer_url)
 
     if chosen_price_tuple is None:
         direct_prices = prod.get("prices")
@@ -444,7 +716,7 @@ def _resolve_ripley_pricing_and_stock(
     active_candidates = [p for p in (ripley_p, sale_p) if p is not None and p > 0]
     best_p = min(active_candidates) if active_candidates else None
     if best_p is None:
-        return (None, None, False)
+        return (None, None, False, eff_offer_url)
 
     all_candidates = [p for p in (orig_p, ripley_p, sale_p) if p is not None and p > 0]
     list_p = orig_p or (max(all_candidates) if all_candidates else best_p)
@@ -453,16 +725,20 @@ def _resolve_ripley_pricing_and_stock(
 
     # 3. Validación combinada de stock real (JSON + JSON-LD + HTML)
     is_in_stock = True
-    if ld_in_stock is False or prod_stock_signal is False or sku_stock_signal is False:
+    has_confirmed_variant = switched_to_available_variant or (sku_stock_signal is True)
+    if sku_stock_signal is False:
         is_in_stock = False
-    elif not check_is_in_stock("ripley", html, status_code=200, has_valid_price=True):
-        is_in_stock = False
-    elif soup.select_one(".out-of-stock, .product-out-of-stock, [data-testid='out-of-stock']") and not soup.select_one(
-        ".btn-add-to-cart, [data-testid='add-to-cart'], button.add-to-cart"
-    ):
-        is_in_stock = False
+    elif not has_confirmed_variant:
+        if ld_in_stock is False or prod_own_state is False or page_has_oos_banner:
+            is_in_stock = False
+        elif not check_is_in_stock("ripley", html, status_code=200, has_valid_price=True):
+            is_in_stock = False
+        elif soup.select_one(".out-of-stock, .product-out-of-stock, [data-testid='out-of-stock']") and not soup.select_one(
+            ".btn-add-to-cart, [data-testid='add-to-cart'], button.add-to-cart"
+        ):
+            is_in_stock = False
 
-    return (best_p, list_p, is_in_stock)
+    return (best_p, list_p, is_in_stock, eff_offer_url)
 
 
 def _is_ripley_search_item_official(item: Dict[str, Any], item_url: str = "") -> bool:
@@ -643,9 +919,18 @@ def _parse_ripley_search_results(
     if search_items:
         url_by_sku = _index_ripley_dom_links(soup, search_url)
         for item in search_items:
-            if item.get("inStock") is False or _is_ripley_node_in_stock(item) is False:
+            base_item_url = _build_ripley_item_url(item, url_by_sku, search_url)
+            if not _is_ripley_search_item_official(item, base_item_url):
                 continue
-            item_url = _build_ripley_item_url(item, url_by_sku, search_url)
+
+            var_ok, _, eff_item_url, var_best_p, var_list_p, has_exp_var_stock = resolve_ripley_available_variant(
+                item,
+                base_url=base_item_url,
+                url_by_sku=url_by_sku,
+            )
+            if not var_ok or (item.get("inStock") is False and not has_exp_var_stock):
+                continue
+            item_url = eff_item_url
             if not _is_ripley_search_item_official(item, item_url):
                 continue
 
@@ -675,7 +960,10 @@ def _parse_ripley_search_results(
             ):
                 continue
 
-            best_p, list_p = _extract_ripley_search_item_prices(item)
+            if var_best_p is not None:
+                best_p, list_p = (var_best_p, var_list_p)
+            else:
+                best_p, list_p = _extract_ripley_search_item_prices(item)
             if not best_p:
                 continue
 
@@ -712,7 +1000,10 @@ def _parse_ripley_search_results(
 
     cards = clean_soup.select(".catalog-product-item, [data-partnumber]")
     for card in cards:
-        if card.select_one(".out-of-stock, .product-out-of-stock"):
+        card_text_low = card.get_text(" ", strip=True).lower()
+        if card.select_one(".out-of-stock, .product-out-of-stock, [class*='out-of-stock']") or any(
+            tok in card_text_low for tok in ("pronto disponible", "sin stock", "agotado", "no disponible")
+        ):
             continue
         link_el = card if card.name == "a" else card.select_one("a[href]")
         raw_href = str(link_el.get("href") or "").strip() if link_el else ""
@@ -783,8 +1074,9 @@ def parse_ripley(
         html,
         flags=re.IGNORECASE | re.DOTALL,
     ).lower()
-    if any(phrase in vis_html for phrase in FORBIDDEN_ERROR_PHRASES_RIPLEY):
+    if any(phrase in vis_html for phrase in HARD_ERROR_PHRASES_RIPLEY):
         return None
+    page_has_oos_banner = any(phrase in vis_html for phrase in OOS_VISIBLE_PHRASES_RIPLEY)
 
     _, clean_offer_url = canonicalize_store_url(offer_url)
     offer_url = clean_offer_url or offer_url
@@ -858,12 +1150,13 @@ def parse_ripley(
                 if prod_brand and prod_title and prod_brand.lower() not in prod_title.lower():
                     prod_title = f"{prod_brand} {prod_title}".strip()
 
-                best_p, list_p, is_in_stock = _resolve_ripley_pricing_and_stock(
+                best_p, list_p, is_in_stock, eff_offer_url = _resolve_ripley_pricing_and_stock(
                     prod=prod,
                     offer_url=offer_url,
                     html=html,
                     soup=soup,
                     ld_in_stock=ld_in_stock,
+                    page_has_oos_banner=page_has_oos_banner,
                 )
 
                 if not is_in_stock:
@@ -893,7 +1186,7 @@ def parse_ripley(
                     if canonical_title and not validate_product_identity(
                         canonical_title,
                         prod_title,
-                        offer_url,
+                        eff_offer_url,
                         store_id="ripley",
                         tech_specs=extracted_meta["tech_specs"],
                         description=prod_desc,
@@ -906,7 +1199,7 @@ def parse_ripley(
                         "price": best_p,
                         "original_price": list_p if (list_p and list_p > best_p) else best_p,
                         "image_url": official_img,
-                        "offer_url": offer_url,
+                        "offer_url": eff_offer_url,
                         "brand": extracted_meta["brand"] or prod_brand,
                         "tech_specs": extracted_meta["tech_specs"],
                         "features": extracted_meta["features"],
@@ -934,12 +1227,13 @@ def parse_ripley(
                     prod_title = f"{prod_brand} {prod_title}".strip()
                 prod_desc = str(prod.get("description") or prod.get("shortDescription") or "").strip()
 
-                best_p, list_p, is_in_stock = _resolve_ripley_pricing_and_stock(
+                best_p, list_p, is_in_stock, eff_offer_url = _resolve_ripley_pricing_and_stock(
                     prod=prod,
                     offer_url=offer_url,
                     html=html,
                     soup=soup,
                     ld_in_stock=ld_in_stock,
+                    page_has_oos_banner=page_has_oos_banner,
                 )
 
                 if not is_in_stock:
@@ -955,7 +1249,7 @@ def parse_ripley(
                     if canonical_title and not validate_product_identity(
                         canonical_title,
                         prod_title,
-                        offer_url,
+                        eff_offer_url,
                         store_id="ripley",
                         tech_specs=extracted_meta["tech_specs"],
                         description=prod_desc,
@@ -973,7 +1267,7 @@ def parse_ripley(
                         "price": best_p,
                         "original_price": list_p if (list_p and list_p > best_p) else best_p,
                         "image_url": img_u,
-                        "offer_url": offer_url,
+                        "offer_url": eff_offer_url,
                         "brand": extracted_meta["brand"] or prod_brand,
                         "tech_specs": extracted_meta["tech_specs"],
                         "features": extracted_meta["features"],
@@ -986,7 +1280,7 @@ def parse_ripley(
 
     # 2. Estrategia JSON-LD (validando offers.availability)
     if ld_active_prices:
-        if ld_in_stock is False or not check_is_in_stock("ripley", html, status_code=200, has_valid_price=True):
+        if page_has_oos_banner or ld_in_stock is False or not check_is_in_stock("ripley", html, status_code=200, has_valid_price=True):
             return None
         ld_title = ld_title_fallback or h1_title
         extracted_meta = extract_product_specs(html, title=ld_title, store_id="ripley")
@@ -1033,7 +1327,7 @@ def parse_ripley(
 
     if css_active_prices:
         p = min(css_active_prices)
-        if ld_in_stock is False or not check_is_in_stock("ripley", html, status_code=200, has_valid_price=True):
+        if page_has_oos_banner or ld_in_stock is False or not check_is_in_stock("ripley", html, status_code=200, has_valid_price=True):
             return None
         list_elem = main_scope.select_one(".catalog-prices__list-price")
         orig = clean_number(list_elem.get_text()) if list_elem else p

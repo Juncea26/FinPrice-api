@@ -10,6 +10,7 @@ Verifica disponibilidad (InStock / AvailableQuantity > 0), limpia la URL canóni
 import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from app.core.logging import get_logger
@@ -21,7 +22,11 @@ from app.collectors.spec_extractor import (
     normalize_brand,
     normalize_raw_pairs_to_specs,
 )
-from app.collectors.url_utils import canonicalize_store_url, is_valid_product_image_url
+from app.collectors.url_utils import (
+    canonicalize_store_url,
+    identify_store_from_host,
+    is_valid_product_image_url,
+)
 from app.collectors.validators import validate_product_identity
 
 logger = get_logger("parsers.vtex_cencosud")
@@ -107,6 +112,83 @@ def clean_number(val: Any) -> Optional[float]:
         return None
 
 
+_VTEX_CANONICAL_HOSTS: Dict[str, str] = {
+    "metro": "www.metro.pe",
+    "wong": "www.wong.pe",
+}
+
+
+def build_vtex_canonical_product_url(
+    item_dict: Dict[str, Any],
+    default_url: str = "",
+    store_hint: str = "",
+) -> str:
+    """
+    Construye la URL canónica de producto VTEX (Wong o Metro) priorizando siempre
+    el `linkText` exacto del JSON de VTEX: `https://www.wong.pe/{linkText}/p` o
+    `https://www.metro.pe/{linkText}/p`.
+    """
+    raw_link = str(item_dict.get("link") or "").strip() if isinstance(item_dict, dict) else ""
+    store_id = (store_hint or "").strip().lower()
+    if store_id not in _VTEX_CANONICAL_HOSTS:
+        for url_cand in (raw_link, str(default_url or "").strip()):
+            if not url_cand:
+                continue
+            cand_store = identify_store_from_host(urlparse(url_cand).netloc)
+            if cand_store in _VTEX_CANONICAL_HOSTS:
+                store_id = cand_store
+                break
+    if store_id not in _VTEX_CANONICAL_HOSTS:
+        return ""
+
+    host = _VTEX_CANONICAL_HOSTS[store_id]
+    link_text = str(item_dict.get("linkText") or "").strip().strip("/") if isinstance(item_dict, dict) else ""
+    if link_text:
+        slug_clean = re.sub(r"/p$", "", link_text, flags=re.IGNORECASE).strip("/")
+        if slug_clean:
+            return f"https://{host}/{slug_clean}/p"
+
+    for candidate in (raw_link, str(default_url or "").strip()):
+        if not candidate:
+            continue
+        full_u = urljoin(f"https://{host}/", candidate)
+        parsed = urlparse(full_u)
+        cand_store = identify_store_from_host(parsed.netloc)
+        if cand_store not in {store_id, "unknown"}:
+            continue
+        path = re.sub(r"/{2,}", "/", parsed.path or "").rstrip("/")
+        path_low = path.lower()
+        if "/api/catalog_system/" in path_low or not path_low.endswith("/p"):
+            continue
+        return f"https://{host}{path}"
+
+    return ""
+
+
+def is_vtex_1p_offer_available(
+    offer: Dict[str, Any],
+    require_is_available_flag: bool = True,
+) -> bool:
+    """
+    Verifica disponibilidad real del vendedor 1P en `commertialOffer` de VTEX:
+    exige `IsAvailable == True` y `AvailableQuantity > 0`.
+    """
+    if not isinstance(offer, dict):
+        return False
+    avail_raw = offer.get("AvailableQuantity")
+    if avail_raw is None:
+        return False
+    try:
+        if int(avail_raw) <= 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+
+    if "IsAvailable" in offer:
+        return offer.get("IsAvailable") is True
+    return not require_is_available_flag
+
+
 def parse_vtex_api_item(item_dict: Dict[str, Any], default_url: str = "") -> Optional[Dict[str, Any]]:
     """
     Extrae precio vigente, precio de lista, stock, imagen oficial y especificaciones
@@ -116,8 +198,9 @@ def parse_vtex_api_item(item_dict: Dict[str, Any], default_url: str = "") -> Opt
         return None
 
     title = str(item_dict.get("productName") or item_dict.get("productTitle") or "").strip()
-    raw_link = str(item_dict.get("link") or default_url).strip()
-    store_id, clean_url = canonicalize_store_url(raw_link)
+    eff_url = build_vtex_canonical_product_url(item_dict, default_url=default_url)
+    if not eff_url:
+        return None
     raw_brand = str(item_dict.get("brand") or "").strip()
     if raw_brand and title and raw_brand.lower() not in title.lower():
         title = f"{raw_brand} {title}".strip()
@@ -145,9 +228,7 @@ def parse_vtex_api_item(item_dict: Dict[str, Any], default_url: str = "") -> Opt
             if seller_id is not None and str(seller_id).strip() != "1":
                 continue
             offer = seller.get("commertialOffer") or {}
-            avail = offer.get("AvailableQuantity", 1)
-            is_avail_flag = offer.get("IsAvailable", True)
-            if (avail is not None and int(avail) <= 0) or is_avail_flag is False:
+            if not is_vtex_1p_offer_available(offer, require_is_available_flag=True):
                 continue
 
             p = clean_number(offer.get("Price") or offer.get("spotPrice"))
@@ -186,7 +267,6 @@ def parse_vtex_api_item(item_dict: Dict[str, Any], default_url: str = "") -> Opt
     specs_text = format_specs_text(raw_pairs=raw_pairs, tech_specs=tech_specs)
 
     desc = str(item_dict.get("description") or item_dict.get("metaTagDescription") or "").strip()
-    eff_url = clean_url or raw_link
 
     return {
         "title": title,
@@ -277,13 +357,14 @@ def _parse_vtex_apollo_state(soup: BeautifulSoup, clean_url: str) -> Optional[Di
         best_p: Optional[float] = None
         orig_p: Optional[float] = None
         any_in_stock = False
+        saw_commertial_offer = False
 
         for k, v in state.items():
             if not isinstance(v, dict):
                 continue
             if k.startswith(f"${prod_key_prefix}") and k.endswith(".commertialOffer"):
-                avail = v.get("AvailableQuantity")
-                if avail is not None and int(avail) <= 0:
+                saw_commertial_offer = True
+                if not is_vtex_1p_offer_available(v, require_is_available_flag=("IsAvailable" in v)):
                     continue
                 p = clean_number(v.get("Price") or v.get("spotPrice"))
                 lp = clean_number(v.get("ListPrice") or v.get("PriceWithoutDiscount"))
@@ -291,6 +372,9 @@ def _parse_vtex_apollo_state(soup: BeautifulSoup, clean_url: str) -> Optional[Di
                     any_in_stock = True
                     best_p = p if (best_p is None or p < best_p) else best_p
                     orig_p = lp if (lp and lp > best_p) else best_p
+
+        if saw_commertial_offer and not any_in_stock:
+            return None
 
         if not any_in_stock or not best_p:
             selling_node = state.get(f"${prod_key_prefix}.priceRange.sellingPrice") or {}
@@ -300,6 +384,8 @@ def _parse_vtex_apollo_state(soup: BeautifulSoup, clean_url: str) -> Optional[Di
 
         if not best_p:
             return None
+
+        eff_apollo_url = build_vtex_canonical_product_url(prod_node, default_url=clean_url) or clean_url
 
         # Imagen oficial
         img_url: Optional[str] = None
@@ -338,7 +424,7 @@ def _parse_vtex_apollo_state(soup: BeautifulSoup, clean_url: str) -> Optional[Di
             "price": best_p,
             "original_price": orig_p if (orig_p and orig_p > best_p) else best_p,
             "image_url": img_url,
-            "offer_url": clean_url,
+            "offer_url": eff_apollo_url,
             "brand": brand,
             "tech_specs": tech_specs,
             "features": features,
