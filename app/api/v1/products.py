@@ -71,6 +71,7 @@ RESERVED_QUERY_PARAMS = {
     "store",
     "min_stores",
     "sort",
+    "preferred_categories",
 }
 
 
@@ -100,6 +101,11 @@ async def get_products(
         description="Ordenamiento opcional (discount, price_asc, price_desc, stores_desc)",
     ),
     sort_order: Optional[Literal["LOW_TO_HIGH", "HIGH_TO_LOW"]] = Query(None),
+    preferred_categories: Optional[str] = Query(
+        None,
+        max_length=400,
+        description="Lista opcional de categorías preferidas separadas por coma para priorizar en el listado",
+    ),
     limit: Optional[int] = Query(None, ge=1, le=5000, description="Límite opcional de productos a retornar"),
     offset: int = Query(0, ge=0, description="Desplazamiento para paginación"),
 ):
@@ -120,6 +126,7 @@ async def get_products(
     clean_os = sanitize_input_text(os, max_length=80)
     clean_stores = sanitize_input_text(enabled_stores, max_length=150)
     clean_store = sanitize_input_text(store, max_length=50)
+    clean_preferred_categories = sanitize_input_text(preferred_categories, max_length=400)
 
     # Capturar cualquier filtro dinámico adicional que corresponda a una clave de tech_specs
     dynamic_specs: Dict[str, str] = {}
@@ -153,6 +160,7 @@ async def get_products(
         "store": clean_store,
         "min_stores": min_stores,
         "sort": sort,
+        "preferred_categories": clean_preferred_categories,
     }
     if catalog_service.has_fresh_base_products_cache():
         payload_bytes = await catalog_service.get_products_serialized_json(

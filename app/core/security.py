@@ -418,6 +418,15 @@ async def verify_api_token_or_client(
             )
     raw_tok = x_finprice_token or authorization
     if raw_tok:
+        tok_stripped = raw_tok.strip()
+        if tok_stripped.lower().startswith("bearer "):
+            tok_stripped = tok_stripped[7:].strip()
+        if tok_stripped.startswith("fp_tok_"):
+            return verify_signed_token(raw_tok)
+        if tok_stripped.count(".") == 2:
+            from app.core.auth import decode_access_token
+
+            return decode_access_token(tok_stripped)
         return verify_signed_token(raw_tok)
     return {"sub": "android-public-client", "scope": "read:catalog"}
 

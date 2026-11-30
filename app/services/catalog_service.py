@@ -164,8 +164,12 @@ class CatalogService:
         store: Optional[str],
         min_stores: Optional[int],
         sort: Optional[str],
+        preferred_categories: Optional[str] = None,
     ) -> Tuple[Any, ...]:
         dyn_key = tuple(sorted((str(k), str(v)) for k, v in (dynamic_specs or {}).items()))
+        pref_key = ",".join(
+            c.strip().lower() for c in (preferred_categories or "").split(",") if c.strip()
+        )
         return (
             search or "",
             category or "",
@@ -185,6 +189,7 @@ class CatalogService:
             store or "",
             min_stores,
             sort or "",
+            pref_key,
         )
 
     def has_fresh_base_products_cache(self) -> bool:
@@ -465,6 +470,7 @@ class CatalogService:
         store: Optional[str] = None,
         min_stores: Optional[int] = None,
         sort: Optional[str] = None,
+        preferred_categories: Optional[str] = None,
     ) -> List[ProductSchema]:
         """Filtra y ordena el catálogo en memoria respondiendo en < 50ms."""
         products = await self._get_base_products(session)
@@ -487,6 +493,7 @@ class CatalogService:
             store=store,
             min_stores=min_stores,
             sort=sort,
+            preferred_categories=preferred_categories,
         )
         now = time.time()
         cached_entry = self._products_query_cache.get(cache_key)
@@ -721,6 +728,19 @@ class CatalogService:
                 )
             )
 
+        if preferred_categories and not category_term:
+            pref_cats = [
+                c.strip()
+                for c in preferred_categories.split(",")
+                if _is_active_filter(c)
+            ]
+            if pref_cats:
+                results.sort(
+                    key=lambda prod: 0
+                    if any(matches_category_filter(prod.category, pref) for pref in pref_cats)
+                    else 1
+                )
+
         safe_offset = max(0, int(offset or 0))
         sliced = (
             results[safe_offset : safe_offset + int(limit)]
@@ -753,6 +773,7 @@ class CatalogService:
         store: Optional[str] = None,
         min_stores: Optional[int] = None,
         sort: Optional[str] = None,
+        preferred_categories: Optional[str] = None,
     ) -> bytes:
         """Retorna el JSON UTF-8 pre-serializado de `get_products` usando caché en memoria de 1800s."""
         cache_key = self._build_products_cache_key(
@@ -774,6 +795,7 @@ class CatalogService:
             store=store,
             min_stores=min_stores,
             sort=sort,
+            preferred_categories=preferred_categories,
         )
         now = time.time()
         cached_json = self._products_json_cache.get(cache_key)
@@ -815,6 +837,7 @@ class CatalogService:
             store=store,
             min_stores=min_stores,
             sort=sort,
+            preferred_categories=preferred_categories,
         )
         payload_bytes = _PRODUCTS_LIST_ADAPTER.dump_json(items, by_alias=True)
         if len(self._products_json_cache) > 128:

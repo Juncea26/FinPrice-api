@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     # Seguridad y autenticación
     FINPRICE_ADMIN_API_KEY: str = "finprice_secret_admin_key_2026"
     FINPRICE_TOKEN_SECRET: str = "finprice_hmac_token_secret_key_2026"
+    JWT_SECRET_KEY: Optional[str] = None
+    JWT_EXPIRE_DAYS: int = 30
+    GOOGLE_WEB_CLIENT_ID: Optional[str] = None
     ALLOWED_ORIGINS: Union[str, List[str]] = "*"
 
     # Base de datos asíncrona real (lee de variable de entorno o .env, fallback a SQLite local)
@@ -53,6 +56,14 @@ class Settings(BaseSettings):
     # Proxy residencial peruano selectivo opcional (por defecto desactivado; DIRECT en todas las tiendas)
     PERU_PROXY_URL: Optional[str] = None
     PERU_PROXY_STORES: str = "ripley,efe,curacao"
+
+    @field_validator("JWT_SECRET_KEY", "GOOGLE_WEB_CLIENT_ID", mode="before")
+    @classmethod
+    def parse_optional_auth_strings(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned if cleaned else None
 
     @field_validator("PERU_PROXY_URL", mode="before")
     @classmethod

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.auth import router as auth_router, subscriptions_router
 from app.api.v1.community import router as community_router
 from app.api.v1.complaints import router as complaints_router
 from app.api.v1.filters import router as filters_router
@@ -39,6 +40,8 @@ from app.services.catalog_service import catalog_service
 api_v1_router = APIRouter(prefix="/api/v1")
 
 # Subrouters
+api_v1_router.include_router(auth_router)
+api_v1_router.include_router(subscriptions_router)
 api_v1_router.include_router(products_router)
 api_v1_router.include_router(categories_router)
 api_v1_router.include_router(filters_router)

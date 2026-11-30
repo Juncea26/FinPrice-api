@@ -2,6 +2,7 @@
 Esquemas Pydantic v2 en camelCase estricto alineados con el dominio móvil
 y esquemas de retrocompatibilidad para /products.
 """
+import re
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 from pydantic.alias_generators import to_camel
@@ -416,4 +417,124 @@ class CategoryCountSchema(BaseModel):
 class CategoriesResponseSchema(BaseModel):
     total_products: int
     categories: List[CategoryCountSchema]
+
+
+# ==============================================================================
+# AUTENTICACIÓN, PREFERENCIAS Y SUSCRIPCIONES (SNAKE_CASE ESTRICTO)
+# ==============================================================================
+
+_EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+
+
+class UserProfileSchema(BaseModel):
+    id: str
+    email: str
+    full_name: str
+    avatar_url: Optional[str] = None
+    preferred_categories: List[str] = Field(default_factory=list)
+    is_active: bool = True
+    created_at: Optional[str] = None
+    plan: str = "free"
+    subscription_status: str = "active"
+    subscription_expires_at: Optional[str] = None
+    has_active_pro: bool = False
+    auto_renew: bool = False
+    provider: str = "none"
+
+
+class AuthTokenResponseSchema(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserProfileSchema
+
+
+class RegisterRequestSchema(BaseModel):
+    full_name: str = Field(..., min_length=2, max_length=150)
+    email: str = Field(..., max_length=255)
+    password: str = Field(..., min_length=8, max_length=128)
+    preferred_categories: Optional[List[str]] = None
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("El nombre completo debe tener al menos 2 caracteres.")
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if not _EMAIL_PATTERN.match(cleaned):
+            raise ValueError("Formato de correo electrónico inválido.")
+        return cleaned
+
+
+class LoginRequestSchema(BaseModel):
+    email: str = Field(..., max_length=255)
+    password: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if not _EMAIL_PATTERN.match(cleaned):
+            raise ValueError("Formato de correo electrónico inválido.")
+        return cleaned
+
+
+class GoogleAuthRequestSchema(BaseModel):
+    id_token: str = Field(..., min_length=10, max_length=8192)
+    preferred_categories: Optional[List[str]] = None
+
+
+class UpdatePreferencesRequestSchema(BaseModel):
+    preferred_categories: Optional[List[str]] = None
+    full_name: Optional[str] = Field(default=None, max_length=150)
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_optional_full_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("El nombre completo debe tener al menos 2 caracteres.")
+        return cleaned
+
+
+class DeleteAccountRequestSchema(BaseModel):
+    confirm_active_subscription: bool = False
+
+
+class DeleteAccountResponseSchema(BaseModel):
+    deleted: bool = True
+    message: str
+
+
+class CancelSubscriptionRequestSchema(BaseModel):
+    reason: str = Field(..., min_length=2, max_length=255)
+    comment: Optional[str] = Field(default=None, max_length=2000)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Debes indicar un motivo de cancelación válido.")
+        return cleaned
+
+
+class CancelSubscriptionResponseSchema(BaseModel):
+    status: str
+    plan: str
+    provider: str
+    auto_renew: bool
+    expires_at: Optional[str] = None
+    subscription_status: str
+    subscription_expires_at: Optional[str] = None
+    has_active_pro: bool = False
+    feedback_id: str
+    message: str
 

@@ -258,6 +258,36 @@ def _ensure_new_columns(sync_conn) -> None:
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_store_listings_gtin ON store_listings (gtin)"))
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_store_listings_mpn ON store_listings (mpn)"))
 
+    dialect_name = getattr(getattr(sync_conn, "dialect", None), "name", "")
+    if "users" in existing_tables:
+        user_cols = {c["name"] for c in inspector.get_columns("users")}
+        if dialect_name == "sqlite":
+            if "preferred_categories_json" not in user_cols:
+                sync_conn.execute(text("ALTER TABLE users ADD COLUMN preferred_categories_json TEXT NOT NULL DEFAULT '[]'"))
+            if "google_sub" not in user_cols:
+                sync_conn.execute(text("ALTER TABLE users ADD COLUMN google_sub VARCHAR(255)"))
+            if "avatar_url" not in user_cols:
+                sync_conn.execute(text("ALTER TABLE users ADD COLUMN avatar_url VARCHAR(700)"))
+            if "is_active" not in user_cols:
+                sync_conn.execute(text("ALTER TABLE users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
+        else:
+            sync_conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS preferred_categories_json TEXT NOT NULL DEFAULT '[]'"))
+            sync_conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub VARCHAR(255)"))
+            sync_conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(700)"))
+            sync_conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_email ON users (email)"))
+        sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub)"))
+
+    if "subscriptions" in existing_tables:
+        sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_subscriptions_user_id ON subscriptions (user_id)"))
+
+    if "payment_transactions" in existing_tables:
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_payment_transactions_user_id ON payment_transactions (user_id)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_payment_transactions_external_reference ON payment_transactions (external_reference)"))
+
+    if "subscription_feedback" in existing_tables:
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_subscription_feedback_user_id ON subscription_feedback (user_id)"))
+
 
 async def _configure_postgres_readonly_role() -> None:
     """

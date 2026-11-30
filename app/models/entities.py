@@ -9,8 +9,10 @@ Tablas:
 - community_posts: Publicaciones de la comunidad con soporte para crear, listar y editar.
 - complaints: Libro de Reclamaciones virtual y registro de quejas/reclamos formal.
 - cancellation_suggestions: Sugerencias y motivos de cancelación de suscripción.
+- users, subscriptions, payment_transactions, subscription_feedback: Cuentas, suscripciones y feedback.
 """
 from datetime import datetime, timezone
+import uuid
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -268,3 +270,105 @@ class StoreListing(Base):
 
 
 StoreListingEntity = StoreListing
+
+
+class User(Base):
+    """Cuenta de usuario real (correo/contraseña o Google Sign-In) con preferencias de categorías."""
+
+    __tablename__ = "users"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    full_name = Column(String(150), nullable=False)
+    password_hash = Column(String(255), nullable=True)
+    google_sub = Column(String(255), unique=True, nullable=True, index=True)
+    avatar_url = Column(String(700), nullable=True)
+    preferred_categories_json = Column(Text, nullable=False, default="[]")
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    updated_at = Column(
+        DateTime,
+        nullable=False,
+        default=utc_now_naive,
+        onupdate=utc_now_naive,
+    )
+
+    subscription = relationship(
+        "Subscription",
+        back_populates="user",
+        uselist=False,
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+    payment_transactions = relationship(
+        "PaymentTransaction",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+
+class Subscription(Base):
+    """Suscripción asociada a un usuario (`free` | `pro`)."""
+
+    __tablename__ = "subscriptions"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    plan = Column(String(20), nullable=False, default="free")
+    status = Column(String(20), nullable=False, default="active")
+    provider = Column(String(30), nullable=False, default="none")
+    expires_at = Column(DateTime, nullable=True)
+    auto_renew = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    updated_at = Column(
+        DateTime,
+        nullable=False,
+        default=utc_now_naive,
+        onupdate=utc_now_naive,
+    )
+
+    user = relationship("User", back_populates="subscription")
+
+
+class PaymentTransaction(Base):
+    """Registro de transacciones de pago para suscripciones Pro."""
+
+    __tablename__ = "payment_transactions"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    provider = Column(String(30), nullable=False)
+    payment_method = Column(String(30), nullable=False)
+    amount_pen = Column(Float, nullable=False)
+    currency = Column(String(10), nullable=False, default="PEN")
+    status = Column(String(20), nullable=False)
+    external_reference = Column(String(255), nullable=True, index=True)
+    metadata_json = Column(Text, nullable=False, default="{}")
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+
+    user = relationship("User", back_populates="payment_transactions")
+
+
+class SubscriptionFeedback(Base):
+    """Retroalimentación al cancelar suscripción; se conserva aunque el usuario elimine su cuenta."""
+
+    __tablename__ = "subscription_feedback"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    user_id = Column(String(36), nullable=True, index=True)
+    plan_at_cancel = Column(String(20), nullable=False, default="pro")
+    reason = Column(String(255), nullable=False)
+    comment = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
