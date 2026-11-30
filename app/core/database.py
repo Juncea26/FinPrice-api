@@ -244,6 +244,19 @@ def _ensure_new_columns(sync_conn) -> None:
         hist_cols = {c["name"] for c in inspector.get_columns("price_history")}
         if "recorded_date" not in hist_cols:
             sync_conn.execute(text("ALTER TABLE price_history ADD COLUMN recorded_date VARCHAR(20)"))
+    if "store_listings" in existing_tables:
+        listing_cols = {c["name"] for c in inspector.get_columns("store_listings")}
+        dialect_name = getattr(getattr(sync_conn, "dialect", None), "name", "")
+        if dialect_name == "sqlite":
+            if "gtin" not in listing_cols:
+                sync_conn.execute(text("ALTER TABLE store_listings ADD COLUMN gtin VARCHAR(32)"))
+            if "mpn" not in listing_cols:
+                sync_conn.execute(text("ALTER TABLE store_listings ADD COLUMN mpn VARCHAR(64)"))
+        else:
+            sync_conn.execute(text("ALTER TABLE store_listings ADD COLUMN IF NOT EXISTS gtin VARCHAR(32)"))
+            sync_conn.execute(text("ALTER TABLE store_listings ADD COLUMN IF NOT EXISTS mpn VARCHAR(64)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_store_listings_gtin ON store_listings (gtin)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_store_listings_mpn ON store_listings (mpn)"))
 
 
 async def _configure_postgres_readonly_role() -> None:

@@ -1398,6 +1398,38 @@ def evaluate_strict_guardrails(
 # 4. EXTRACTOR GENÉRICO DE EAN / GTIN / MPN
 # ==============================================================================
 
+def is_valid_gs1_gtin(digits: str) -> bool:
+    """Valida el dígito verificador GS1 para códigos reales de 8, 12, 13 o 14 dígitos."""
+    if not digits or not digits.isdigit() or len(digits) not in {8, 12, 13, 14}:
+        return False
+    total = sum(
+        int(ch) * (3 if idx % 2 == 0 else 1)
+        for idx, ch in enumerate(reversed(digits[:-1]))
+    )
+    expected_check = (10 - (total % 10)) % 10
+    return expected_check == int(digits[-1])
+
+
+def normalize_gtin(raw_val: Any) -> Optional[str]:
+    """
+    Normaliza de forma estricta un código GTIN/EAN oficial (8, 12, 13 o 14 dígitos con
+    dígito verificador GS1 válido), rechazando SKUs internos de tienda, ceros repetidos e IDs no válidos.
+    """
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    raw_s = str(raw_val).strip()
+    if not raw_s or not re.fullmatch(r"[\d\s\-]+", raw_s):
+        return None
+    digits = re.sub(r"\D", "", raw_s)
+    if len(digits) not in {8, 12, 13, 14}:
+        return None
+    if len(set(digits)) <= 1 or digits.startswith("00000"):
+        return None
+    if not is_valid_gs1_gtin(digits):
+        return None
+    return digits
+
+
 def _normalize_gtin(raw_val: Any) -> Optional[str]:
     if raw_val is None or isinstance(raw_val, bool):
         return None
@@ -1409,17 +1441,27 @@ def _normalize_gtin(raw_val: Any) -> Optional[str]:
     return digits
 
 
-def _normalize_mpn(raw_val: Any) -> Optional[str]:
+def normalize_mpn(raw_val: Any) -> Optional[str]:
+    """
+    Normaliza códigos reales de fabricante (ej. `SM-A376B`, `SM-S938B`, `QN65Q70D`,
+    `CFI-2015`, `15-FB3021LA`, `MD3Y4CL/A`) rechazando estrictamente SKUs numéricos internos de retail.
+    """
     if raw_val is None or isinstance(raw_val, bool):
         return None
     s = str(raw_val).strip()
     if not s or len(s) < 5 or len(s) > 32:
         return None
     low = s.lower()
-    # Excluir IDs de marketplace de Ripley/ConectaRetail o URLs/HTML
-    if low.startswith("pmp") or "http" in low or " " in s.strip():
+    # Excluir IDs de marketplace/tiendas (Ripley PMP/numérico+P, URLs, HTML, internos SKU/PROD)
+    if low.startswith("pmp") or "http" in low or ".html" in low or ".com" in low or any(c.isspace() for c in s):
         return None
     if re.search(r"ip3\d{10,}", low):
+        return None
+    if re.fullmatch(r"url_[0-9a-f]{8,}", low):
+        return None
+    if re.fullmatch(r"(?:sku|prod|item|mkp|sc|ref)[-_]?\d+", low):
+        return None
+    if re.fullmatch(r"\d{6,}[a-z]", low):
         return None
     compact = re.sub(r"[^a-z0-9]", "", low)
     if len(compact) < 5 or len(compact) > 24:
@@ -1439,6 +1481,10 @@ def _normalize_mpn(raw_val: Any) -> Optional[str]:
     return compact
 
 
+def _normalize_mpn(raw_val: Any) -> Optional[str]:
+    return normalize_mpn(raw_val)
+
+
 _INLINE_MPN_PATTERNS: Tuple[str, ...] = (
     r"\bmodelo\s*[:#]?\s*([a-z0-9]{2,8}(?:-[a-z0-9]{2,8}){1,3}|8[0-9][a-z0-9]{8})\b",
     r"\b([a-z]{1,3}\d{3,4}[a-z]{1,3}-[a-z]{2}\d{3,4}[a-z]?)\b",
@@ -1447,7 +1493,9 @@ _INLINE_MPN_PATTERNS: Tuple[str, ...] = (
     r"\b(zaf\d{5}[a-z]{2})\b",
     r"\b(1[34567]-[a-z]{2}\d{4}la)\b",
     r"\b((?:lbu|lab|alt|rea|brp|any|crt|rmo|mgk|bvl)-lx\d)\b",
-    r"\b(sm-[a-z]\d{3}[a-z0-9]{2,8})\b",
+    r"\b(sm-[a-z]\d{3}[a-z0-9]{1,8})\b",
+    r"\b(qn\d{2}[a-z]\d{2,3}[a-z0-9]{1,4})\b",
+    r"\b(cfi-\d{4}[a-z]?)\b",
     r"\b(tb\d{3}[a-z]{2})\b",
 )
 

@@ -28,6 +28,13 @@ COMPOUND_COLOR_PHRASES: Tuple[str, ...] = (
     "azul medianoche",
     "azul ultramarino",
     "azul glaciar",
+    "azul profundo",
+    "rojo profundo",
+    "verde profundo",
+    "azul marino",
+    "verde bosque",
+    "azul oceano",
+    "azul océano",
     "blanco estelar",
     "negro medianoche",
     "negro espacial",
@@ -89,8 +96,23 @@ COMPOUND_COLOR_PHRASES: Tuple[str, ...] = (
     "awesome iceblue",
 )
 
+# Sufijos reales de gama/modelo que NUNCA deben ser eliminados por `strip_color_tokens`
+PROTECTED_MODEL_SUFFIXES: Set[str] = {
+    "lite",
+    "pro",
+    "max",
+    "ultra",
+    "plus",
+    "air",
+    "mini",
+    "fe",
+    "neo",
+    "edge",
+    "note",
+}
+
 # Modificadores de tono/color compuestos: solo se eliminan cuando acompañan a un color
-# o quedan huérfanos al final del título. REGLA ESTRICTA: "lite" NUNCA debe incluirse aquí.
+# o quedan huérfanos al final del título. REGLA ESTRICTA: sufijos reales de modelo NUNCA deben incluirse aquí.
 COLOR_MODIFIER_TOKENS: Set[str] = {
     "light",
     "dark",
@@ -115,6 +137,36 @@ COLOR_MODIFIER_TOKENS: Set[str] = {
     "clara",
     "oscuro",
     "oscura",
+    "profundo",
+    "profunda",
+    "medianoche",
+    "estelar",
+    "cosmico",
+    "cosmica",
+    "cósmico",
+    "cósmica",
+    "espacial",
+    "marino",
+    "marina",
+    "cielo",
+    "hielo",
+    "menta",
+    "bosque",
+    "oceano",
+    "océano",
+    "atardecer",
+    "amanecer",
+    "brillante",
+    "mate",
+    "metalico",
+    "metálico",
+    "metalica",
+    "metálica",
+    "titanio",
+    "perla",
+    "arena",
+    "desierto",
+    "natural",
 }
 
 # Diccionario completo de tokens de color individuales (Español + Inglés, con y sin tilde)
@@ -265,10 +317,10 @@ _COMPOUND_PATTERNS = [
 
 _NORMALIZED_SINGLE_COLORS: Set[str] = {
     _strip_accents(tok.lower()) for tok in SINGLE_COLOR_TOKENS
-}
+} - PROTECTED_MODEL_SUFFIXES
 _NORMALIZED_COLOR_MODIFIERS: Set[str] = {
     _strip_accents(tok.lower()) for tok in COLOR_MODIFIER_TOKENS
-} - {"lite"}
+} - PROTECTED_MODEL_SUFFIXES
 
 
 def _extract_word_core(token: str) -> str:
@@ -281,15 +333,15 @@ def is_color_token(token: str) -> bool:
     if not token:
         return False
     norm = _strip_accents(token.strip().lower())
-    return norm in _NORMALIZED_SINGLE_COLORS
+    return norm not in PROTECTED_MODEL_SUFFIXES and norm in _NORMALIZED_SINGLE_COLORS
 
 
 def _is_color_modifier_token(token: str) -> bool:
-    """Indica si una palabra es un modificador compuesto de color (excluyendo estrictamente 'lite')."""
+    """Indica si una palabra es un modificador compuesto de color (protegiendo gamas reales de modelo)."""
     if not token:
         return False
     norm = _strip_accents(token.strip().lower())
-    return norm != "lite" and norm in _NORMALIZED_COLOR_MODIFIERS
+    return norm not in PROTECTED_MODEL_SUFFIXES and norm in _NORMALIZED_COLOR_MODIFIERS
 
 
 def strip_color_tokens(text: str) -> str:

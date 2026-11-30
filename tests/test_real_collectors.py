@@ -5092,6 +5092,412 @@ def test_vtex_linktext_urls_and_strict_1p_availability():
     assert parsed_cat.listings[0].url == "https://www.metro.pe/celular-xiaomi-redmi-a7-pro-5501/p"
 
 
+def test_normalize_gtin_and_mpn_strict_validation():
+    from app.collectors.tech_normalizer import (
+        is_valid_gs1_gtin,
+        normalize_gtin,
+        normalize_mpn,
+    )
+
+    # Valid GS1 GTIN-13 / UPC-A / EAN-8 (supports digits with hyphens/spaces)
+    assert is_valid_gs1_gtin("7809601112661") is True
+    assert is_valid_gs1_gtin("0711719577294") is True
+    assert normalize_gtin("7809601112661") == "7809601112661"
+    assert normalize_gtin("0711-7195-77294") == "0711719577294"
+    assert normalize_gtin("711719570974") == "711719570974"
+
+    # Reject invalid check digits, repeated digits, leading zeros, SKUs, letters/slashes
+    assert is_valid_gs1_gtin("0195949123456") is False
+    assert normalize_gtin("0195949123456") is None
+    assert normalize_gtin("1111111111111") is None
+    assert normalize_gtin("0000012345678") is None
+    assert normalize_gtin("123456789") is None
+    assert normalize_gtin("EAN: 0711719577294") is None
+    assert normalize_gtin("SKU-7809601112661") is None
+    assert normalize_gtin("SM-A376B/DS") is None
+
+    # Valid manufacturer model codes (canonical lowercase alphanumeric compact form)
+    assert normalize_mpn("sm-a376b") == "sma376b"
+    assert normalize_mpn("SM-S938B/DS") == "sms938bds"
+    assert normalize_mpn("qn65q70d") == "qn65q70d"
+    assert normalize_mpn("cfi-2015") == "cfi2015"
+    assert normalize_mpn("15-fb3021la") == "15fb3021la"
+    assert normalize_mpn("md3y4cl/a") == "md3y4cla"
+
+    # Reject numeric store SKUs, tech spec tokens, and internal/marketplace tokens
+    assert normalize_mpn("200435891") is None
+    assert normalize_mpn("12345678") is None
+    assert normalize_mpn("N/A") is None
+    assert normalize_mpn("AB") is None
+    assert normalize_mpn("128GB") is None
+    assert normalize_mpn("SKU-123456") is None
+    assert normalize_mpn("MKP-123456") is None
+    assert normalize_mpn("PMP000099123") is None
+
+
+def test_color_stripper_spanish_modifiers_and_protected_model_suffixes():
+    from app.collectors.color_stripper import PROTECTED_MODEL_SUFFIXES, strip_color_tokens
+    from app.collectors.tech_normalizer import build_structured_match_key
+
+    iphone_blue = strip_color_tokens('Apple iPhone 17 Pro Max 6.9" 512GB Azul Profundo')
+    iphone_plain = strip_color_tokens('Apple iPhone 17 Pro Max 6.9" 512GB')
+    assert iphone_blue == iphone_plain
+    assert "profundo" not in iphone_blue.lower()
+    assert "pro" in iphone_blue.lower() and "max" in iphone_blue.lower()
+
+    assert build_structured_match_key(
+        'Apple iPhone 17 Pro Max 6.9" 512GB Azul Profundo',
+        category="smartphones",
+        brand="Apple",
+    ) == build_structured_match_key(
+        'Apple iPhone 17 Pro Max 6.9" 512GB',
+        category="smartphones",
+        brand="Apple",
+    )
+
+    for variant in (
+        "Samsung Galaxy S26 256GB Negro Cosmico",
+        "Samsung Galaxy S26 256GB Gris Espacial",
+        "Samsung Galaxy S26 256GB Azul Marino",
+        "Samsung Galaxy S26 256GB Verde Bosque",
+        "Samsung Galaxy S26 256GB Blanco Perla",
+        "Samsung Galaxy S26 256GB Titanio Natural",
+        "Samsung Galaxy S26 256GB Medianoche",
+        "Samsung Galaxy S26 256GB Estelar",
+    ):
+        assert strip_color_tokens(variant).lower() == "samsung galaxy s26 256gb"
+
+    # All real tech model suffixes must never be stripped as colors
+    for suffix in ("Lite", "Pro", "Max", "Ultra", "Plus", "Air", "Mini", "FE", "Neo", "Edge", "Note"):
+        assert suffix.lower() in PROTECTED_MODEL_SUFFIXES
+        stripped = strip_color_tokens(f"Samsung Galaxy Modelo {suffix} 256GB")
+        assert suffix.lower() in stripped.lower(), f"Suffix {suffix} was stripped incorrectly: {stripped}"
+
+
+def test_category_crawler_extracts_gtin_and_mpn_without_extra_http(tmp_path):
+    from sqlalchemy import create_engine, inspect, text
+    from app.collectors.category_crawler import parse_category_listing_page
+    from app.collectors.category_registry import get_category_spec
+    from app.core.database import _ensure_new_columns
+
+    # 1) Idempotent SQLite migration adds gtin/mpn columns and indexes safely
+    db_file = tmp_path / "legacy_migration.db"
+    engine = create_engine(f"sqlite:///{db_file}")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE store_listings ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "store VARCHAR(32) NOT NULL, "
+                "store_sku VARCHAR(128) NOT NULL, "
+                "ean VARCHAR(32), "
+                "url VARCHAR(1024) NOT NULL, "
+                "title VARCHAR(512) NOT NULL, "
+                "category VARCHAR(64) NOT NULL, "
+                "price FLOAT NOT NULL)"
+            )
+        )
+        _ensure_new_columns(conn)
+        _ensure_new_columns(conn)
+
+    cols = {c["name"] for c in inspect(engine).get_columns("store_listings")}
+    idxs = {i["name"] for i in inspect(engine).get_indexes("store_listings")}
+    assert "gtin" in cols and "mpn" in cols
+    assert "ix_store_listings_gtin" in idxs and "ix_store_listings_mpn" in idxs
+    engine.dispose()
+
+    # 2) Light category JSON extraction without extra PDP HTTP requests
+    falabella_payload = {
+        "props": {
+            "pageProps": {
+                "results": [
+                    {
+                        "productId": "149123456",
+                        "displayName": "Samsung Galaxy A37 5G 256GB",
+                        "brand": "SAMSUNG",
+                        "url": "https://www.falabella.com.pe/falabella-pe/product/149123456/samsung-galaxy-a37",
+                        "ean": "7809601112661",
+                        "model": "SM-A376B",
+                        "prices": [{"type": "internetPrice", "price": ["1599"]}],
+                        "availability": {"isAvailable": True},
+                    }
+                ]
+            }
+        }
+    }
+    html = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(falabella_payload)}</script>'
+    parsed_falabella = parse_category_listing_page(
+        store="falabella",
+        html_or_json=html,
+        page_url="https://www.falabella.com.pe/falabella-pe/category/cat760706/Celulares-y-Smartphones",
+        category_spec=get_category_spec("celulares"),
+    )
+    assert len(parsed_falabella.listings) == 1
+    assert parsed_falabella.listings[0].gtin == "7809601112661"
+    assert parsed_falabella.listings[0].ean == "7809601112661"
+    assert parsed_falabella.listings[0].mpn == "sma376b"
+
+    # 3) VTEX extraction captures GS1 EAN and alphanumeric MPN while rejecting numeric store SKUs
+    wong_payload = [
+        {
+            "productId": "998877",
+            "productName": "Consola PlayStation 5 Slim 1TB Sony",
+            "brand": "Sony",
+            "linkText": "consola-playstation-5-slim-1tb-sony",
+            "productReference": "CFI-2015",
+            "items": [
+                {
+                    "itemId": "554433",
+                    "ean": "0711719577294",
+                    "sellers": [
+                        {
+                            "sellerId": "1",
+                            "commertialOffer": {
+                                "Price": 2399.0,
+                                "ListPrice": 2699.0,
+                                "AvailableQuantity": 4,
+                                "IsAvailable": True,
+                            },
+                        }
+                    ],
+                }
+            ],
+        },
+        {
+            "productId": "998878",
+            "productName": "Consola Xbox Series S 512GB Microsoft",
+            "brand": "Microsoft",
+            "linkText": "consola-xbox-series-s-512gb",
+            "productReference": "200435891",
+            "items": [
+                {
+                    "itemId": "554434",
+                    "ean": "0195949123456",
+                    "sellers": [
+                        {
+                            "sellerId": "1",
+                            "commertialOffer": {
+                                "Price": 1499.0,
+                                "AvailableQuantity": 2,
+                                "IsAvailable": True,
+                            },
+                        }
+                    ],
+                }
+            ],
+        },
+    ]
+    parsed_wong = parse_category_listing_page(
+        store="wong",
+        html_or_json=json.dumps(wong_payload),
+        page_url="https://www.wong.pe/api/catalog_system/pub/products/search/tecnologia/videojuegos",
+        category_spec=get_category_spec("consolas"),
+    )
+    assert len(parsed_wong.listings) == 2
+    ps5 = next(item for item in parsed_wong.listings if "PlayStation 5" in item.title)
+    xbox = next(item for item in parsed_wong.listings if "Xbox Series S" in item.title)
+    assert ps5.gtin == "0711719577294"
+    assert ps5.mpn == "cfi2015"
+    assert xbox.gtin is None
+    assert xbox.mpn is None
+
+
+@pytest.mark.asyncio
+async def test_catalog_promoter_preclustering_by_gtin_and_mpn_with_strict_guardrails(tmp_path):
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.orm import selectinload
+
+    from app.collectors.catalog_promoter import promote_store_listings
+    from app.core.database import Base
+    from app.models.entities import ProductEntity, StoreListing
+
+    db_file = tmp_path / "gtin_mpn_promoter.db"
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    SessionMaker = async_sessionmaker(bind=test_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with SessionMaker() as session:
+        session.add_all(
+            [
+                # 1) Merge by valid GTIN despite divergent titles
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_GTIN_A",
+                    category="celulares",
+                    title="Celular Samsung Linea A 256GB Negro",
+                    brand="Samsung",
+                    price=1499.0,
+                    original_price=1799.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9001/samsung-a",
+                    image_url="https://media.falabella.com.pe/9001.jpg",
+                    gtin="7809601112661",
+                    ean="7809601112661",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="ripley",
+                    store_sku="R_GTIN_A",
+                    category="celulares",
+                    title="Smartphone Samsung Edicion Titanium 256 GB",
+                    brand="Samsung",
+                    price=1549.0,
+                    original_price=1799.0,
+                    url="https://simple.ripley.com.pe/smartphone-samsung-edicion-2009001p",
+                    image_url="https://rimage.ripley.com.pe/9001.jpg",
+                    gtin="7809601112661",
+                    ean="7809601112661",
+                    in_stock=True,
+                ),
+                # 2) Merge by (brand, MPN) despite divergent titles and no GTIN
+                StoreListing(
+                    store="efe",
+                    store_sku="E_MPN_B",
+                    category="laptops",
+                    title="Laptop Gamer HP Victus 16GB 512GB",
+                    brand="HP",
+                    price=3299.0,
+                    original_price=3899.0,
+                    url="https://www.efe.com.pe/laptop-hp-15-fb3021la.html",
+                    image_url="https://www.efe.com.pe/media/victus.jpg",
+                    mpn="15-FB3021LA",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="curacao",
+                    store_sku="C_MPN_B",
+                    category="laptops",
+                    title="Notebook HP Serie Especial 16GB 512GB",
+                    brand="HP",
+                    price=3349.0,
+                    original_price=3899.0,
+                    url="https://www.lacuracao.pe/notebook-hp-15-fb3021la.html",
+                    image_url="https://www.lacuracao.pe/media/victus.jpg",
+                    mpn="15-FB3021LA",
+                    in_stock=True,
+                ),
+                # 3) Reject merge on guardrail contradiction (256GB vs 512GB) even with identical GTIN
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_CAP_256",
+                    category="celulares",
+                    title="Samsung Galaxy A57 5G 256GB",
+                    brand="Samsung",
+                    price=1699.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9010/a57-256",
+                    image_url="https://media.falabella.com.pe/9010.jpg",
+                    gtin="7809601112685",
+                    ean="7809601112685",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="hiraoka",
+                    store_sku="H_CAP_512",
+                    category="celulares",
+                    title="Samsung Galaxy A57 5G 512GB",
+                    brand="Samsung",
+                    price=1999.0,
+                    url="https://hiraoka.com.pe/samsung-a57-512",
+                    image_url="https://hiraoka.com.pe/media/a57-512.jpg",
+                    gtin="7809601112685",
+                    ean="7809601112685",
+                    in_stock=True,
+                ),
+                # 4) Reject combo vs solo hardware even with identical (brand, MPN)
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_SOLO_M",
+                    category="accesorios_pc",
+                    title="Mouse Inalambrico Logitech MK470-BLK",
+                    brand="Logitech",
+                    price=129.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9020/mouse-mk470",
+                    image_url="https://media.falabella.com.pe/9020.jpg",
+                    mpn="MK470-BLK",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="ripley",
+                    store_sku="R_COMBO_M",
+                    category="accesorios_pc",
+                    title="Combo Teclado y Mouse Logitech MK470-BLK",
+                    brand="Logitech",
+                    price=249.0,
+                    url="https://simple.ripley.com.pe/combo-teclado-mouse-2009020p",
+                    image_url="https://rimage.ripley.com.pe/9020.jpg",
+                    mpn="MK470-BLK",
+                    in_stock=True,
+                ),
+                # 5) Fallback without GTIN or MPN remains intact
+                StoreListing(
+                    store="metro",
+                    store_sku="M_FALLBACK",
+                    category="audifonos",
+                    title="Audifonos Sony WH-1000XM5 Inalambricos Negro",
+                    brand="Sony",
+                    price=1199.0,
+                    url="https://www.metro.pe/audifonos-sony-xm5/p",
+                    image_url="https://www.metro.pe/media/xm5.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="wong",
+                    store_sku="W_FALLBACK",
+                    category="audifonos",
+                    title="Audifonos Sony WH-1000XM5 Bluetooth Plata",
+                    brand="Sony",
+                    price=1249.0,
+                    url="https://www.wong.pe/audifonos-sony-xm5/p",
+                    image_url="https://www.wong.pe/media/xm5.jpg",
+                    in_stock=True,
+                ),
+            ]
+        )
+        await session.commit()
+
+        summary = await promote_store_listings(session)
+        assert summary.total_promoted_products == 7
+        assert summary.new_multi_store_groups == 3
+        assert summary.new_single_store_products == 4
+
+        products = (
+            await session.execute(
+                select(ProductEntity).options(selectinload(ProductEntity.store_offers))
+            )
+        ).scalars().all()
+
+        def _offers_set(prod):
+            return {(o.store_id, o.price) for o in prod.store_offers}
+
+        # Find merged GTIN group
+        gtin_prod = next(p for p in products if ("falabella", 1499.0) in _offers_set(p))
+        assert _offers_set(gtin_prod) == {("falabella", 1499.0), ("ripley", 1549.0)}
+
+        # Find merged MPN group
+        mpn_prod = next(p for p in products if ("efe", 3299.0) in _offers_set(p))
+        assert _offers_set(mpn_prod) == {("efe", 3299.0), ("curacao", 3349.0)}
+
+        # Verify 256GB vs 512GB stay separate despite shared GTIN
+        p_256 = next(p for p in products if ("falabella", 1699.0) in _offers_set(p))
+        p_512 = next(p for p in products if ("hiraoka", 1999.0) in _offers_set(p))
+        assert p_256.id != p_512.id
+
+        # Verify solo vs combo stay separate despite shared MPN
+        p_solo = next(p for p in products if ("falabella", 129.0) in _offers_set(p))
+        p_combo = next(p for p in products if ("ripley", 249.0) in _offers_set(p))
+        assert p_solo.id != p_combo.id
+
+        # Verify fallback without GTIN/MPN merged via existing logic
+        p_fb = next(p for p in products if ("metro", 1199.0) in _offers_set(p))
+        assert _offers_set(p_fb) == {("metro", 1199.0), ("wong", 1249.0)}
+
+    await test_engine.dispose()
+
+
+
+
 
 
 

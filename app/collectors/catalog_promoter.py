@@ -53,6 +53,8 @@ from app.collectors.tech_normalizer import (
     is_incomplete_spec_listing,
     is_signature_specific_enough,
     is_strict_tech_product,
+    normalize_gtin,
+    normalize_mpn,
     strip_accents_lower,
 )
 from app.collectors.url_utils import (
@@ -140,6 +142,34 @@ class _EnrichedListing:
     model_core_key: Optional[Tuple[str, str, str, str]] = None
     is_incomplete_spec: bool = False
     last_seen_at: Optional[datetime] = None
+    gtins: Set[str] = field(default_factory=set)
+    is_combo_or_bundle: bool = False
+
+
+_COMBO_BUNDLE_KEYWORD_RE = re.compile(r"\b(?:combo|bundle|kit)\b", flags=re.IGNORECASE)
+_GIFT_CONNECTOR_RE = re.compile(
+    r"(?:^|\s)(?:\+|con|incluye)\s+"
+    r"(?:audifonos?|earbuds?|buds|watch|reloj|smartwatch|funda|case|cargador|mochila|mouse|teclado|lapiz|stylus|pen|parlante|soundbar|tv|juego|videojuego|control|mando|dualsense|regalo|fit\d?)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_combo_or_bundle_listing(title: str, category: str = "") -> bool:
+    """Detecta si un título corresponde a un combo/bundle/regalo para nunca mezclarlo con equipo solo."""
+    raw = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not raw:
+        return False
+    cat_low = strip_accents_lower(category or "").strip()
+    low = strip_accents_lower(raw)
+
+    if cat_low == "accesorios_pc" and "teclado" in low and "mouse" in low:
+        return True
+    if _COMBO_BUNDLE_KEYWORD_RE.search(low):
+        return True
+    stripped = _strip_bundles_and_colors(raw, category=cat_low).strip()
+    if stripped != raw:
+        return True
+    return bool(_GIFT_CONNECTOR_RE.search(low))
 
 
 def _to_naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -486,23 +516,37 @@ def _enrich_raw_listing(
     img = ensure_https_image_url(str(getattr(row, "image_url", "") or "").strip()) or ""
 
     codes = extract_product_codes(title=title, url=eff_url)
+    gtins: Set[str] = set()
     eans: Set[str] = set()
-    db_ean = _normalize_gtin(getattr(row, "ean", None))
-    if db_ean:
-        eans.add(db_ean)
+    for raw_g in (getattr(row, "gtin", None), getattr(row, "ean", None)):
+        strict_g = normalize_gtin(raw_g)
+        if strict_g:
+            gtins.add(strict_g)
+            eans.add(strict_g)
+        else:
+            compat_g = _normalize_gtin(raw_g)
+            if compat_g:
+                eans.add(compat_g)
     for g in codes.get("gtin") or []:
-        ng = _normalize_gtin(g)
-        if ng:
-            eans.add(ng)
+        strict_g = normalize_gtin(g)
+        if strict_g:
+            gtins.add(strict_g)
+            eans.add(strict_g)
+        else:
+            compat_g = _normalize_gtin(g)
+            if compat_g:
+                eans.add(compat_g)
 
     mpns: Set[str] = set()
     for m in codes.get("mpn") or []:
-        nm = _normalize_mpn(m)
+        nm = normalize_mpn(m)
         if nm:
             mpns.add(nm)
-    db_mpn = _normalize_mpn(getattr(row, "mpn", None))
+    db_mpn = normalize_mpn(getattr(row, "mpn", None))
     if db_mpn and not re.search(r"(?:mouse|mochila|intel|amd|funda)$", db_mpn):
         mpns.add(db_mpn)
+
+    is_combo = _is_combo_or_bundle_listing(title, category=effective_category)
 
     sig = build_canonical_product_signature(
         title=title,
@@ -569,6 +613,8 @@ def _enrich_raw_listing(
         model_core_key=model_core_key,
         is_incomplete_spec=incomplete_spec,
         last_seen_at=row_last_seen,
+        gtins=gtins,
+        is_combo_or_bundle=is_combo,
     )
 
 
@@ -608,15 +654,19 @@ def _match_existing_product(
             continue
         prod: ProductEntity = meta["entity"]
 
-        exact_ean = bool(cand.eans & meta["eans"])
+        exact_ean = bool((cand.gtins or cand.eans) & meta["eans"])
         exact_mpn = bool(cand.mpns & meta["mpns"])
         if exact_ean or exact_mpn:
-            if are_listings_variant_compatible(meta["profile"], cand.variant_profile) and evaluate_strict_guardrails(
-                canonical_title=prod.title,
-                scraped_title=cand.title,
-                scraped_url=cand.offer_url,
-                target_specs=meta["tech_specs"],
-                exact_code_matched=True,
+            if (
+                cand.is_combo_or_bundle == meta["is_combo_or_bundle"]
+                and are_listings_variant_compatible(meta["profile"], cand.variant_profile)
+                and evaluate_strict_guardrails(
+                    canonical_title=prod.title,
+                    scraped_title=cand.title,
+                    scraped_url=cand.offer_url,
+                    target_specs=meta["tech_specs"],
+                    exact_code_matched=True,
+                )
             ):
                 return (prod, "ean" if exact_ean else "mpn")
 
@@ -686,12 +736,42 @@ def _cluster_remaining_listings(
             x = parent[x]
         return x
 
-    def _can_merge_components(members_a: Sequence[int], members_b: Sequence[int]) -> bool:
+    def _can_merge_components(
+        members_a: Sequence[int],
+        members_b: Sequence[int],
+        via_factory_code: bool = False,
+    ) -> bool:
         for ma in members_a:
-            prof_a = items[ma].variant_profile
+            item_a = items[ma]
+            prof_a = item_a.variant_profile
             for mb in members_b:
-                if not are_listings_variant_compatible(prof_a, items[mb].variant_profile):
+                item_b = items[mb]
+                if not are_listings_variant_compatible(prof_a, item_b.variant_profile):
                     return False
+                if via_factory_code:
+                    if item_a.is_combo_or_bundle != item_b.is_combo_or_bundle:
+                        return False
+                    specs_a = {"Marca": item_a.brand} if item_a.brand else None
+                    specs_b = {"Marca": item_b.brand} if item_b.brand else None
+                    if not (
+                        evaluate_strict_guardrails(
+                            canonical_title=item_a.title,
+                            scraped_title=item_b.title,
+                            scraped_url=item_b.offer_url,
+                            cand_specs=specs_b,
+                            target_specs=specs_a,
+                            exact_code_matched=True,
+                        )
+                        and evaluate_strict_guardrails(
+                            canonical_title=item_b.title,
+                            scraped_title=item_a.title,
+                            scraped_url=item_a.offer_url,
+                            cand_specs=specs_a,
+                            target_specs=specs_b,
+                            exact_code_matched=True,
+                        )
+                    ):
+                        return False
 
         combined_prices = [items[k].price for k in members_a] + [items[k].price for k in members_b]
         ref_p = max(combined_prices) if len(combined_prices) == 2 else float(statistics.median(combined_prices))
@@ -699,7 +779,7 @@ def _cluster_remaining_listings(
             return False
         return True
 
-    def _try_union(a_idx: int, b_idx: int) -> bool:
+    def _try_union(a_idx: int, b_idx: int, via_factory_code: bool = False) -> bool:
         ra = _find(a_idx)
         rb = _find(b_idx)
         if ra == rb:
@@ -708,7 +788,7 @@ def _cluster_remaining_listings(
         members_a = comp_members[ra]
         members_b = comp_members[rb]
 
-        if not _can_merge_components(members_a, members_b):
+        if not _can_merge_components(members_a, members_b, via_factory_code=via_factory_code):
             return False
 
         if len(members_a) < len(members_b):
@@ -720,6 +800,10 @@ def _cluster_remaining_listings(
         del comp_members[rb]
         return True
 
+    # Agrupación previa 100% aditiva por GTIN válido o (marca + MPN normalizado)
+    gtin_pre_buckets: Dict[str, List[int]] = {}
+    mpn_pre_buckets: Dict[Tuple[str, str], List[int]] = {}
+
     ean_buckets: Dict[Tuple[str, str], List[int]] = {}
     mpn_buckets: Dict[Tuple[str, str], List[int]] = {}
     url_buckets: Dict[Tuple[str, str, str], List[int]] = {}
@@ -730,6 +814,11 @@ def _cluster_remaining_listings(
 
     for idx, item in enumerate(items):
         brand_key = strip_accents_lower(item.brand or "")
+        for g in sorted(item.gtins):
+            gtin_pre_buckets.setdefault(g, []).append(idx)
+        if brand_key:
+            for m in sorted(item.mpns):
+                mpn_pre_buckets.setdefault((brand_key, m), []).append(idx)
         for g in sorted(item.eans):
             ean_buckets.setdefault((item.effective_category, g), []).append(idx)
         for m in sorted(item.mpns):
@@ -749,6 +838,16 @@ def _cluster_remaining_listings(
                     (item.store, item.effective_category, brand_key, norm_clean_title), []
                 ).append(idx)
 
+    # 1. Pre-emparejamiento aditivo por identificador de fábrica con guardrails estrictos
+    for factory_bucket_map in (gtin_pre_buckets, mpn_pre_buckets):
+        for bucket in factory_bucket_map.values():
+            if len(bucket) < 2:
+                continue
+            anchor = bucket[0]
+            for other in bucket[1:]:
+                _try_union(anchor, other, via_factory_code=True)
+
+    # 2. Flujo existente intacto (URL, parent_id, firma estructurada, similitud textual)
     for bucket_map in (
         ean_buckets,
         mpn_buckets,
@@ -1083,6 +1182,7 @@ async def promote_store_listings(
                 "tech_specs": raw_specs,
                 "eans": {_normalize_gtin(g) for g in (codes.get("gtin") or []) if _normalize_gtin(g)},
                 "mpns": {_normalize_mpn(m) for m in (codes.get("mpn") or []) if _normalize_mpn(m)},
+                "is_combo_or_bundle": _is_combo_or_bundle_listing(p.title, category=cat_slug),
                 "offer_urls": offer_urls_set,
                 "store_parent_ids": parent_ids_set,
                 "offer_stores": offer_stores_set,
@@ -1442,7 +1542,9 @@ async def promote_store_listings(
                 member.entity.category = member.effective_category
                 member.entity.normalized_signature = member.canonical_signature
                 if member.mpns and (not member.entity.mpn or re.search(r"(?:mouse|mochila|intel|amd|funda)$", str(member.entity.mpn), re.I)):
-                    member.entity.mpn = sorted(member.mpns)[0]
+                    member.entity.mpn = sorted(member.mpns)[0][:64]
+                if member.gtins and not getattr(member.entity, "gtin", None):
+                    member.entity.gtin = sorted(member.gtins)[0][:32]
 
         # Construir ficha técnica + imagen + descripción limpia
         seed_specs: Dict[str, str] = {}

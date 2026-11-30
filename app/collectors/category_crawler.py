@@ -63,6 +63,8 @@ from app.collectors.tech_normalizer import (
     build_canonical_product_signature,
     extract_product_codes,
     is_strict_tech_product,
+    normalize_gtin,
+    normalize_mpn,
     normalize_tech_text,
     strip_accents_lower,
 )
@@ -184,6 +186,7 @@ class ScrapedListing:
     in_stock: bool = True
     seller_name: Optional[str] = None
     mpn: Optional[str] = None
+    gtin: Optional[str] = None
     ean: Optional[str] = None
     normalized_signature: str = ""
 
@@ -363,6 +366,122 @@ def _is_falabella_listing_in_stock(item: Dict[str, Any]) -> bool:
     return True
 
 
+_FACTORY_GTIN_KEYS: Tuple[str, ...] = (
+    "gtin13",
+    "gtin14",
+    "gtin12",
+    "gtin8",
+    "gtin",
+    "ean13",
+    "ean",
+    "barcode",
+    "codigobarras",
+)
+
+_FACTORY_MPN_KEYS: Tuple[str, ...] = (
+    "mpn",
+    "manufacturerpartnumber",
+    "modelcode",
+    "manufacturercode",
+    "codigofabricante",
+    "productreferencecode",
+    "productreference",
+    "referenceid",
+    "referencecode",
+    "model",
+    "modelo",
+    "partnumber",
+)
+
+
+def _extract_factory_codes_from_json_item(item: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Extracción ligera de `(gtin, mpn)` desde campos de fábrica presentes en JSON de listado."""
+    if not isinstance(item, dict):
+        return (None, None)
+
+    found_gtin: Optional[str] = None
+    found_mpn: Optional[str] = None
+
+    stack: List[Tuple[Any, int]] = [(item, 0)]
+    seen_ids: Set[int] = set()
+    while stack and (found_gtin is None or found_mpn is None):
+        node, depth = stack.pop(0)
+        if id(node) in seen_ids or depth > 3:
+            continue
+        seen_ids.add(id(node))
+
+        if isinstance(node, list):
+            for elem in node[:20]:
+                if isinstance(elem, (dict, list)):
+                    stack.append((elem, depth + 1))
+            continue
+
+        if not isinstance(node, dict):
+            continue
+
+        kv_name = str(node.get("Key") or node.get("key") or node.get("name") or node.get("id") or "").strip().lower()
+        kv_val = node.get("Value") if "Value" in node else node.get("value")
+        if kv_name and kv_val is not None:
+            kv_norm = re.sub(r"[^a-z0-9]", "", kv_name)
+            if found_gtin is None and any(gk in kv_norm for gk in ("ean", "gtin", "barcode", "codigobarras")):
+                found_gtin = normalize_gtin(kv_val)
+            elif found_mpn is None and kv_norm in {"refid", "mpn", "model", "modelo", "partnumber", "numerodeparte", "manufacturerpartnumber"}:
+                found_mpn = normalize_mpn(kv_val)
+
+        for k, v in node.items():
+            k_norm = re.sub(r"[^a-z0-9]", "", str(k).lower())
+            if found_gtin is None and k_norm in _FACTORY_GTIN_KEYS:
+                vals = v if isinstance(v, list) else [v]
+                for val_cand in vals:
+                    g = normalize_gtin(val_cand)
+                    if g:
+                        found_gtin = g
+                        break
+            elif found_mpn is None and k_norm in _FACTORY_MPN_KEYS:
+                if isinstance(v, str):
+                    m = normalize_mpn(v)
+                    if m:
+                        found_mpn = m
+                elif isinstance(v, list):
+                    for val_cand in v[:10]:
+                        m = normalize_mpn(val_cand) if not isinstance(val_cand, (dict, list)) else None
+                        if m:
+                            found_mpn = m
+                            break
+            if isinstance(v, (dict, list)) and k_norm not in {"prices", "images", "media", "mediaurls"}:
+                stack.append((v, depth + 1))
+
+    return (found_gtin, found_mpn)
+
+
+def _extract_factory_codes_from_dom_card(card: Optional[Tag]) -> Tuple[Optional[str], Optional[str]]:
+    """Extracción ligera de `(gtin, mpn)` desde atributos HTML data-* o <meta itemprop=...> de una tarjeta."""
+    if card is None:
+        return (None, None)
+
+    found_gtin: Optional[str] = None
+    found_mpn: Optional[str] = None
+
+    for attr in ("data-gtin13", "data-gtin", "data-ean", "data-barcode"):
+        if found_gtin is None and card.get(attr):
+            found_gtin = normalize_gtin(card.get(attr))
+    for attr in ("data-mpn", "data-model", "data-manufacturer-part-number", "data-product-sku", "data-partnumber"):
+        if found_mpn is None and card.get(attr):
+            found_mpn = normalize_mpn(card.get(attr))
+
+    for meta_el in card.select("[itemprop]"):
+        prop = re.sub(r"[^a-z0-9]", "", str(meta_el.get("itemprop") or "").lower())
+        val = meta_el.get("content") or meta_el.get_text(" ", strip=True)
+        if not val:
+            continue
+        if found_gtin is None and prop in _FACTORY_GTIN_KEYS:
+            found_gtin = normalize_gtin(val)
+        elif found_mpn is None and prop in _FACTORY_MPN_KEYS:
+            found_mpn = normalize_mpn(val)
+
+    return (found_gtin, found_mpn)
+
+
 def _finalize_candidate_listing(
     *,
     store: str,
@@ -380,6 +499,7 @@ def _finalize_candidate_listing(
     is_broad_category: bool,
     explicit_mpn: Optional[str] = None,
     explicit_ean: Optional[str] = None,
+    explicit_gtin: Optional[str] = None,
 ) -> Tuple[Optional[ScrapedListing], str]:
     """
     Aplica filtros comunes de calidad, clasificación de categoría, extracción de códigos
@@ -428,15 +548,22 @@ def _finalize_candidate_listing(
         full_title = title
 
     codes = extract_product_codes(title=full_title, url=eff_url)
-    mpn_val = _normalize_mpn(explicit_mpn) if explicit_mpn else None
-    if not mpn_val and codes.get("mpn"):
-        mpn_val = codes["mpn"][0]
+    mpn_val = normalize_mpn(explicit_mpn) if explicit_mpn else None
+    if not mpn_val:
+        for cand_m in codes.get("mpn") or []:
+            nm = normalize_mpn(cand_m)
+            if nm:
+                mpn_val = nm
+                break
 
-    ean_val = str(explicit_ean or "").strip() or None
-    if ean_val and not re.match(r"^\d{8,14}$", ean_val):
-        ean_val = None
-    if not ean_val and codes.get("gtin"):
-        ean_val = codes["gtin"][0]
+    gtin_val = normalize_gtin(explicit_gtin) or normalize_gtin(explicit_ean)
+    if not gtin_val:
+        for cand_g in codes.get("gtin") or []:
+            ng = normalize_gtin(cand_g)
+            if ng:
+                gtin_val = ng
+                break
+    ean_val = gtin_val
 
     orig_val = round(float(original_price), 2) if (original_price and float(original_price) > price_val) else price_val
     sku_val = str(raw_sku or "").strip()[:120] or compute_fallback_sku(store, eff_url)
@@ -456,7 +583,8 @@ def _finalize_candidate_listing(
             image_url=_normalize_image_candidate(image_url, page_url=page_url),
             in_stock=bool(in_stock),
             seller_name=(seller_name or _STORE_DISPLAY_SELLER_NAMES.get(store, store.title()))[:120],
-            mpn=mpn_val[:120] if mpn_val else None,
+            mpn=mpn_val[:64] if mpn_val else None,
+            gtin=gtin_val[:32] if gtin_val else None,
             ean=ean_val[:32] if ean_val else None,
             normalized_signature=sig[:500],
         ),
@@ -526,6 +654,7 @@ def _extract_falabella_group_listings(
                         img_u = item["media"].get("url")
 
                     in_stock = _is_falabella_listing_in_stock(item)
+                    item_gtin, item_mpn = _extract_factory_codes_from_json_item(item)
                     listing, reason = _finalize_candidate_listing(
                         store=store,
                         raw_sku=sku_id,
@@ -540,6 +669,9 @@ def _extract_falabella_group_listings(
                         category_spec=category_spec,
                         page_url=page_url,
                         is_broad_category=is_broad_category,
+                        explicit_mpn=item_mpn,
+                        explicit_gtin=item_gtin,
+                        explicit_ean=item_gtin,
                     )
                     if listing:
                         result.listings.append(listing)
@@ -613,6 +745,7 @@ def _extract_falabella_group_listings(
             or any(tok in pod_text_low for tok in ("pronto disponible", "sin stock", "agotado", "no disponible"))
         )
 
+        pod_gtin, pod_mpn = _extract_factory_codes_from_dom_card(pod)
         listing, reason = _finalize_candidate_listing(
             store=store,
             raw_sku=pod.get("data-key") or pod.get("data-sku"),
@@ -627,6 +760,9 @@ def _extract_falabella_group_listings(
             category_spec=category_spec,
             page_url=page_url,
             is_broad_category=is_broad_category,
+            explicit_mpn=pod_mpn,
+            explicit_gtin=pod_gtin,
+            explicit_ean=pod_gtin,
         )
         if listing:
             result.listings.append(listing)
@@ -769,6 +905,9 @@ def _extract_ripley_listings(
                 chosen_sku or item.get("partNumber") or item.get("parentProductID") or item.get("sku") or ""
             ).strip()
             seller_val = str(item.get("seller") or item.get("sellerName") or "Ripley").strip()
+            rip_gtin, rip_mpn = _extract_factory_codes_from_json_item(item)
+            if not rip_mpn and chosen_sku:
+                rip_mpn = normalize_mpn(chosen_sku)
 
             listing, reason = _finalize_candidate_listing(
                 store="ripley",
@@ -784,6 +923,9 @@ def _extract_ripley_listings(
                 category_spec=category_spec,
                 page_url=page_url,
                 is_broad_category=is_broad_category,
+                explicit_mpn=rip_mpn,
+                explicit_gtin=rip_gtin,
+                explicit_ean=rip_gtin,
             )
             if listing:
                 result.listings.append(listing)
@@ -829,6 +971,7 @@ def _extract_ripley_listings(
             or any(tok in card_text_low for tok in ("pronto disponible", "sin stock", "agotado", "no disponible"))
         )
 
+        card_gtin, card_mpn = _extract_factory_codes_from_dom_card(card)
         listing, reason = _finalize_candidate_listing(
             store="ripley",
             raw_sku=card.get("data-partnumber"),
@@ -843,6 +986,9 @@ def _extract_ripley_listings(
             category_spec=category_spec,
             page_url=page_url,
             is_broad_category=is_broad_category,
+            explicit_mpn=card_mpn,
+            explicit_gtin=card_gtin,
+            explicit_ean=card_gtin,
         )
         if listing:
             result.listings.append(listing)
@@ -1024,6 +1170,10 @@ def _extract_magento_listings(
             or any(tok in card_text_low for tok in ("agotado", "sin stock", "pronto disponible", "no disponible"))
         )
 
+        mag_gtin, mag_mpn = _extract_factory_codes_from_dom_card(card)
+        if not mag_mpn and sku_val:
+            mag_mpn = normalize_mpn(sku_val)
+
         listing, reason = _finalize_candidate_listing(
             store=store,
             raw_sku=str(sku_val) if sku_val else None,
@@ -1038,6 +1188,9 @@ def _extract_magento_listings(
             category_spec=category_spec,
             page_url=page_url,
             is_broad_category=is_broad_category,
+            explicit_mpn=mag_mpn,
+            explicit_gtin=mag_gtin,
+            explicit_ean=mag_gtin,
         )
         if listing:
             result.listings.append(listing)
@@ -1149,6 +1302,9 @@ def _extract_vtex_listings(
                     result.discarded_filtered += 1
                 continue
 
+            vtex_gtin, vtex_mpn = _extract_factory_codes_from_json_item(item_dict)
+            eff_vtex_gtin = normalize_gtin(chosen_ean) or vtex_gtin
+            eff_vtex_mpn = normalize_mpn(item_dict.get("productReference")) or vtex_mpn
             listing, reason = _finalize_candidate_listing(
                 store=store,
                 raw_sku=chosen_sku_id or str(item_dict.get("productId") or ""),
@@ -1163,8 +1319,9 @@ def _extract_vtex_listings(
                 category_spec=category_spec,
                 page_url=page_url,
                 is_broad_category=is_broad_category,
-                explicit_mpn=str(item_dict.get("productReference") or "").strip() or None,
-                explicit_ean=chosen_ean,
+                explicit_mpn=eff_vtex_mpn,
+                explicit_gtin=eff_vtex_gtin,
+                explicit_ean=chosen_ean or eff_vtex_gtin,
             )
             if listing:
                 result.listings.append(listing)
@@ -1307,9 +1464,11 @@ async def upsert_store_listings(
                 if item.image_url:
                     existing.image_url = item.image_url
                 if item.mpn:
-                    existing.mpn = item.mpn
-                if item.ean:
-                    existing.ean = item.ean
+                    existing.mpn = item.mpn[:64]
+                if item.gtin:
+                    existing.gtin = item.gtin[:32]
+                if item.ean or item.gtin:
+                    existing.ean = (item.ean or item.gtin)[:32]
 
                 if item.url != existing.url and item.url not in row_by_url:
                     row_by_url.pop(existing.url, None)
@@ -1335,8 +1494,9 @@ async def upsert_store_listings(
                     image_url=item.image_url,
                     in_stock=item.in_stock,
                     seller_name=item.seller_name,
-                    mpn=item.mpn,
-                    ean=item.ean,
+                    mpn=item.mpn[:64] if item.mpn else None,
+                    gtin=item.gtin[:32] if item.gtin else None,
+                    ean=(item.ean or item.gtin)[:32] if (item.ean or item.gtin) else None,
                     normalized_signature=item.normalized_signature,
                     first_seen_at=now,
                     last_seen_at=now,
