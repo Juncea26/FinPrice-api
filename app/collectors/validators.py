@@ -6,7 +6,7 @@ Sistema de Triple Candado de Integridad de Producto (Zero False-Positive Guard).
    - Validación estricta de capacidad de almacenamiento (Storage Match)
 2. Candado 2: Aislamiento de DOM Principal en Parsers (sin contaminación de carruseles)
 3. Candado 3: Filtro Estadístico Anti-Outliers de Precio (validate_cross_store_prices)
-   - Descarta ofertas con precio < 55% del precio de referencia inter-tienda
+   - Descarta ofertas con precio < 10% del precio de referencia inter-tienda (permite descuentos reales hasta 90% off)
    - Protección de imagen oficial canónica de alta resolución
 """
 import json
@@ -624,12 +624,16 @@ def _extract_offer_store_id(offer: Any) -> str:
     )
 
 
+PRICE_OUTLIER_MIN_RATIO: float = 0.10
+
+
 def validate_cross_store_prices(offers: Sequence[T]) -> List[T]:
     """
     Filtro Estadístico Anti-Outliers de Precio:
     1. Toma la lista de precios válidos [p1, p2, ...] de las tiendas para ese producto.
     2. Calcula reference_price = max(prices) si hay 2 tiendas, o la mediana si hay 3 o más tiendas.
-    3. Excluye automáticamente cualquier oferta con offer.price < (reference_price * 0.55)
+    3. Excluye automáticamente cualquier oferta con offer.price < (reference_price * 0.10)
+       (permite descuentos reales hasta 90% off y rechaza anomalías extremas < 10%)
        y registra en logs: "[PRICE_OUTLIER_REJECTED] {store_id}: S/ {offer.price} vs referencia S/ {reference_price}".
     """
     if not offers:
@@ -645,13 +649,13 @@ def validate_cross_store_prices(offers: Sequence[T]) -> List[T]:
     else:
         reference_price = float(statistics.median(prices))
 
-    min_allowed_price = reference_price * 0.55
+    min_allowed_price = reference_price * PRICE_OUTLIER_MIN_RATIO
     filtered_offers: List[T] = []
 
     for offer in valid_offers:
         price = _extract_offer_price(offer)
         store_id = _extract_offer_store_id(offer)
-        if price < min_allowed_price:
+        if (price + 1e-9) < min_allowed_price:
             logger.warning(
                 f"[PRICE_OUTLIER_REJECTED] {store_id}: S/ {price} vs referencia S/ {reference_price}"
             )

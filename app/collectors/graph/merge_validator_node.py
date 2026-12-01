@@ -9,7 +9,7 @@ Consolida las ofertas extraídas de las 8 tiendas aplicando:
    10.9"==11" en tablets/laptops, conectividad Wi-Fi vs Cellular/5G).
 2. Candado 1 de Identidad (validate_product_identity) y limpieza de URL canónica.
 3. Deduplicación por tienda (mejor precio en stock por store_id).
-4. Filtro Estadístico de Cordura de Precios y Anti-Outliers (0.55 <= price / median <= 1.65).
+4. Filtro Estadístico de Cordura de Precios y Anti-Outliers (0.10 <= price / median <= 1.65).
 5. Actualización de la caché persistente de URLs verificadas (register_verified_store_url).
 """
 import asyncio
@@ -109,7 +109,7 @@ class MergeAnswersNode(BaseGraphNode):
 
         identity_verified: List[ExtractedOfferSchema] = list(best_by_store.values())
 
-        # 2. Filtro estadístico anti-outliers y cordura de precios (0.55 <= price / median <= 1.65)
+        # 2. Filtro estadístico anti-outliers y cordura de precios (0.10 <= price / median <= 1.65)
         sanity_filtered = filter_offers_by_price_sanity(identity_verified)
         cross_store_clean = validate_cross_store_prices(sanity_filtered)
 

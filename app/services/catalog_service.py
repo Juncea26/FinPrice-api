@@ -35,6 +35,7 @@ from app.collectors.spec_extractor import (
     normalize_brand,
 )
 from app.collectors.validators import (
+    PRICE_OUTLIER_MIN_RATIO,
     validate_cross_store_prices,
     validate_product_identity,
 )
@@ -316,7 +317,7 @@ class CatalogService:
                     recorded_date=rec_date,
                 )
                 for day_off, date_lbl, h_price, rec_date in history_by_prod.get(p.id, [])
-                if h_price >= (eff_best_price * 0.55)
+                if (h_price + 1e-9) >= (eff_best_price * PRICE_OUTLIER_MIN_RATIO)
             ]
             price_history.sort(key=lambda x: x.day_offset)
 

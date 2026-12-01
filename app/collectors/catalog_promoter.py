@@ -66,6 +66,7 @@ from app.collectors.url_utils import (
     is_valid_product_image_url,
 )
 from app.collectors.validators import (
+    PRICE_OUTLIER_MIN_RATIO,
     select_best_canonical_image,
     validate_cross_store_prices,
     validate_product_identity,
@@ -662,7 +663,7 @@ def _match_existing_product(
         if cand.brand and meta["brand_low"] and cand.brand.lower() != meta["brand_low"]:
             return False
         ref_price = meta["ref_price"]
-        if ref_price > 0 and not ((ref_price * 0.55) <= cand.price <= (ref_price * 1.85)):
+        if ref_price > 0 and ((cand.price + 1e-9) < (ref_price * PRICE_OUTLIER_MIN_RATIO) or cand.price > (ref_price * 1.85)):
             return False
         return True
 
@@ -820,7 +821,7 @@ def _cluster_remaining_listings(
 
         combined_prices = [items[k].price for k in members_a] + [items[k].price for k in members_b]
         ref_p = max(combined_prices) if len(combined_prices) == 2 else float(statistics.median(combined_prices))
-        if ref_p > 0 and min(combined_prices) < (ref_p * 0.50):
+        if ref_p > 0 and (min(combined_prices) + 1e-9) < (ref_p * PRICE_OUTLIER_MIN_RATIO):
             return False
         return True
 
@@ -1542,7 +1543,7 @@ async def promote_store_listings(
 
         offers_changed = False
         for store_id, (cand, match_reason) in best_by_store.items():
-            if ref_med > 0 and cand.price < (ref_med * 0.55):
+            if ref_med > 0 and (cand.price + 1e-9) < (ref_med * PRICE_OUTLIER_MIN_RATIO):
                 continue
 
             existing_off = existing_offers_map.get(store_id)

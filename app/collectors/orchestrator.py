@@ -76,6 +76,7 @@ from app.collectors.universal_matcher import (
     universal_resolver,
 )
 from app.collectors.validators import (
+    PRICE_OUTLIER_MIN_RATIO,
     check_is_in_stock,
     select_best_canonical_image,
     validate_cross_store_prices,
@@ -667,11 +668,11 @@ class CollectorOrchestrator:
                             prod.image_url = ""
                             break
 
-                # Limpiar puntos de historial contaminados (outliers < 55% del best_price)
+                # Limpiar puntos de historial contaminados (outliers < 10% del best_price)
                 valid_history_prices: List[float] = []
                 sorted_hist = sorted(list(prod.price_history), key=lambda h: h.day_offset)
                 for hp in sorted_hist:
-                    if hp.price < (best_price * 0.55):
+                    if (hp.price + 1e-9) < (best_price * PRICE_OUTLIER_MIN_RATIO):
                         await session.delete(hp)
                     else:
                         if hp.day_offset == 0:

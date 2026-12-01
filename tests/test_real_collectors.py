@@ -5,7 +5,7 @@ Verifica:
 1. Extractores reales por retailer con aislamiento de DOM (.product-info-main) y filtrado de carruseles
 2. Sistema de Triple Candado de Integridad (Zero False-Positive Guard):
    - validate_product_identity (bloqueo de accesorios, familia/modelo/sufijos exactos, capacidad storage)
-   - validate_cross_store_prices (filtro estadístico anti-outliers < 55% de referencia)
+   - validate_cross_store_prices (filtro estadístico anti-outliers < 10% de referencia)
    - Caso real de regresión: Xiaomi Redmi Note 15 Pro 5G 512GB (Hiraoka S/ 1829.00 vs Efe Redmi A7/A3 S/ 399.00)
    - Saneamiento automático de base de datos en arranque y sync
 3. Regla Zero-Mock: ausencia de URLs inventadas, dominios falsos o imágenes genéricas
@@ -17,6 +17,7 @@ Verifica:
 9. Retrocompatibilidad de GET /products
 """
 import json
+import logging
 import os
 import shutil
 import pytest
@@ -324,46 +325,99 @@ def test_validate_product_identity_redmi_note_15_pro_vs_intruders():
     ) is False
 
 
-def test_validate_cross_store_prices_outlier_rejection():
+def test_validate_cross_store_prices_outlier_rejection(caplog):
     """
-    Verifica que validate_cross_store_prices rechace cualquier oferta cuyo precio
-    sea menor al 55% del precio de referencia (max para 2 tiendas, mediana para >=3 tiendas).
+    Verifica que validate_cross_store_prices permita descuentos reales de hasta 90% off
+    (precio >= 10% de referencia) y rechace con [PRICE_OUTLIER_REJECTED] solo anomalías
+    extremas (< 10% del precio de referencia: max para 2 tiendas, mediana para >=3 tiendas).
     """
-    offers_two_stores = [
-        ScrapedOffer(
-            store_id="hiraoka",
-            store_name="Hiraoka",
-            title="Xiaomi Redmi Note 15 Pro 5G 512GB 12GB RAM",
-            price=1829.00,
-            original_price=1999.00,
-            offer_url="https://hiraoka.com.pe/celular-xiaomi-redmi-note-15-pro-5g-6-8-512gb-12gb-ram-cafe-moca",
-            image_url="https://hiraoka.com.pe/pub/media/catalog/product/redmi_note_15_pro.jpg",
-        ),
-        ScrapedOffer(
-            store_id="efe",
-            store_name="Tiendas Efe",
-            title="Xiaomi Redmi A7 / A3 13MP",
-            price=399.00,
-            original_price=599.00,
-            offer_url="https://www.efe.com.pe/redmi-a7pro-4gb-128gb-black-a7problack.html",
-            image_url="https://www.efe.com.pe/media/catalog/product/redmi_a7.jpg",
-        ),
-    ]
+    # 1. Descuento real del 53% (S/ 189 vs S/ 399) -> ACEPTADO
+    with caplog.at_level(logging.WARNING, logger="finprice.collectors.validators"):
+        caplog.clear()
+        offers_53_off = [
+            {"store_id": "hiraoka", "store_name": "Hiraoka", "price": 399.00},
+            {"store_id": "falabella", "store_name": "Falabella", "price": 189.00},
+        ]
+        filtered_53 = validate_cross_store_prices(offers_53_off)
+        assert [o["price"] for o in filtered_53] == [399.00, 189.00]
+        assert "[PRICE_OUTLIER_REJECTED]" not in caplog.text
 
-    filtered = validate_cross_store_prices(offers_two_stores)
-    assert len(filtered) == 1
-    assert filtered[0].store_id == "hiraoka"
-    assert filtered[0].price == 1829.00
+        # 2. Remates extremos de 85%–90% off (S/ 50 vs S/ 399, S/ 40 vs S/ 400, S/ 39.90 vs S/ 399) -> ACEPTADOS
+        caplog.clear()
+        offers_87_off = [
+            {"store_id": "hiraoka", "store_name": "Hiraoka", "price": 399.00},
+            {"store_id": "ripley", "store_name": "Ripley", "price": 50.00},
+        ]
+        filtered_87 = validate_cross_store_prices(offers_87_off)
+        assert [o["price"] for o in filtered_87] == [399.00, 50.00]
+        assert "[PRICE_OUTLIER_REJECTED]" not in caplog.text
 
-    # Verificar también para 3 tiendas usando la mediana
-    offers_three_stores = [
-        {"store_id": "hiraoka", "store_name": "Hiraoka", "price": 1829.00},
-        {"store_id": "curacao", "store_name": "La Curacao", "price": 1899.00},
-        {"store_id": "efe", "store_name": "Tiendas Efe", "price": 599.00},  # < 1829 * 0.55 (1005.95)
-    ]
-    filtered_three = validate_cross_store_prices(offers_three_stores)
-    assert len(filtered_three) == 2
-    assert [o["price"] for o in filtered_three] == [1829.00, 1899.00]
+        caplog.clear()
+        offers_90_exact = [
+            {"store_id": "hiraoka", "store_name": "Hiraoka", "price": 400.00},
+            {"store_id": "efe", "store_name": "Tiendas Efe", "price": 40.00},
+        ]
+        filtered_90 = validate_cross_store_prices(offers_90_exact)
+        assert [o["price"] for o in filtered_90] == [400.00, 40.00]
+        assert "[PRICE_OUTLIER_REJECTED]" not in caplog.text
+
+        caplog.clear()
+        offers_90_float_edge = [
+            {"store_id": "hiraoka", "store_name": "Hiraoka", "price": 399.00},
+            {"store_id": "efe", "store_name": "Tiendas Efe", "price": 39.90},
+        ]
+        filtered_90_edge = validate_cross_store_prices(offers_90_float_edge)
+        assert [o["price"] for o in filtered_90_edge] == [399.00, 39.90]
+        assert "[PRICE_OUTLIER_REJECTED]" not in caplog.text
+
+        # 3. Error extremo >90% off (S/ 20 vs S/ 399 y S/ 10 vs S/ 2000) -> RECHAZADO con [PRICE_OUTLIER_REJECTED]
+        caplog.clear()
+        offers_20_vs_399 = [
+            ScrapedOffer(
+                store_id="hiraoka",
+                store_name="Hiraoka",
+                title="Audifonos Sony WH-CH520",
+                price=399.00,
+                original_price=449.00,
+                offer_url="https://hiraoka.com.pe/audifonos-sony-wh-ch520",
+                image_url="https://hiraoka.com.pe/pub/media/catalog/product/wh_ch520.jpg",
+            ),
+            ScrapedOffer(
+                store_id="efe",
+                store_name="Tiendas Efe",
+                title="Audifonos Sony WH-CH520",
+                price=20.00,
+                original_price=399.00,
+                offer_url="https://www.efe.com.pe/audifonos-sony-wh-ch520.html",
+                image_url="https://www.efe.com.pe/media/catalog/product/wh_ch520.jpg",
+            ),
+        ]
+        filtered_20 = validate_cross_store_prices(offers_20_vs_399)
+        assert len(filtered_20) == 1
+        assert filtered_20[0].store_id == "hiraoka"
+        assert filtered_20[0].price == 399.00
+        assert "[PRICE_OUTLIER_REJECTED]" in caplog.text
+
+        caplog.clear()
+        offers_10_vs_2000 = [
+            {"store_id": "hiraoka", "store_name": "Hiraoka", "price": 2000.00},
+            {"store_id": "curacao", "store_name": "La Curacao", "price": 10.00},
+        ]
+        filtered_10 = validate_cross_store_prices(offers_10_vs_2000)
+        assert [o["price"] for o in filtered_10] == [2000.00]
+        assert "[PRICE_OUTLIER_REJECTED]" in caplog.text
+
+        # 4. Verificar también para 3 tiendas usando la mediana (< 10% de mediana rechazado)
+        caplog.clear()
+        offers_three_stores = [
+            {"store_id": "hiraoka", "store_name": "Hiraoka", "price": 1829.00},
+            {"store_id": "curacao", "store_name": "La Curacao", "price": 1899.00},
+            {"store_id": "efe", "store_name": "Tiendas Efe", "price": 120.00},  # < 1829 * 0.10 (182.90)
+        ]
+        filtered_three = validate_cross_store_prices(offers_three_stores)
+        assert len(filtered_three) == 2
+        assert [o["price"] for o in filtered_three] == [1829.00, 1899.00]
+        assert "[PRICE_OUTLIER_REJECTED]" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1587,7 +1641,7 @@ def test_match_product_universal_6_rules_full_corpus():
     3. Almacenamiento validado en el corpus completo (title, tech_specs o description) y rechazo si declara 256GB/64GB.
     4. Tamaño de pantalla con tolerancia comercial en Tablets (10.9" == 11") y exactitud en TVs (55" != 65").
     5. Conectividad: bloquea iPad Wi-Fi + Cellular / 5G cuando el objetivo es solo Wi-Fi.
-    6. Filtro estadístico de cordura de precios (0.55 <= price / median <= 1.65).
+    6. Filtro estadístico de cordura de precios (0.10 <= price / median <= 1.65).
     """
     target_ipad = {
         "title": "Apple iPad 11 Pulgadas A16 Wi-Fi 128GB Azul",
@@ -1641,17 +1695,75 @@ def test_match_product_universal_6_rules_full_corpus():
         },
     ) is False
 
-    # Regla 6: Filtro estadístico de cordura de precios (0.55 <= price / median <= 1.65)
+    # Regla 6: Filtro estadístico de cordura de precios (0.10 <= price / median <= 1.65)
     raw_offers = [
         {"store_id": "falabella", "price": 1899.0},
         {"store_id": "tottus", "price": 1899.0},
         {"store_id": "hiraoka", "price": 1949.0},
         {"store_id": "efe", "price": 1979.0},
-        {"store_id": "curacao", "price": 129.0},   # Accesorio/funda < 0.55 * mediana
+        {"store_id": "curacao", "price": 129.0},   # Error extremo < 0.10 * mediana (192.40)
         {"store_id": "ripley", "price": 4599.0},   # Otro modelo caro > 1.65 * mediana
     ]
     sane = filter_offers_by_price_sanity(raw_offers)
     assert [o["store_id"] for o in sane] == ["falabella", "tottus", "hiraoka", "efe"]
+
+
+def test_filter_offers_by_price_sanity_90_percent_floor_and_upper_ceiling(caplog):
+    """
+    Verifica que filter_offers_by_price_sanity acepte descuentos de hasta 90% off
+    (53% y 85%-90% off), rechace errores extremos >90% off con [PRICE_OUTLIER_REJECTED]
+    y mantenga intacto el techo superior de 1.65x.
+    """
+    with caplog.at_level(logging.WARNING, logger="finprice.collectors.universal_matcher"):
+        # 53% off (S/ 189 vs S/ 399), 87.5% off (S/ 50 vs S/ 399) y 90% exacto (S/ 40 vs S/ 400)
+        caplog.clear()
+        assert [o["price"] for o in filter_offers_by_price_sanity([
+            {"store_id": "hiraoka", "price": 399.0},
+            {"store_id": "falabella", "price": 189.0},
+        ])] == [399.0, 189.0]
+        assert "[PRICE_OUTLIER_REJECTED]" not in caplog.text
+
+        caplog.clear()
+        assert [o["price"] for o in filter_offers_by_price_sanity([
+            {"store_id": "hiraoka", "price": 399.0},
+            {"store_id": "ripley", "price": 50.0},
+        ])] == [399.0, 50.0]
+        assert "[PRICE_OUTLIER_REJECTED]" not in caplog.text
+
+        caplog.clear()
+        assert [o["price"] for o in filter_offers_by_price_sanity([
+            {"store_id": "hiraoka", "price": 400.0},
+            {"store_id": "efe", "price": 40.0},
+        ])] == [400.0, 40.0]
+        assert "[PRICE_OUTLIER_REJECTED]" not in caplog.text
+
+        # Error >90% off (S/ 20 vs S/ 399 y S/ 10 vs S/ 2000) -> RECHAZADO
+        caplog.clear()
+        kept_20 = filter_offers_by_price_sanity([
+            {"store_id": "hiraoka", "price": 399.0},
+            {"store_id": "efe", "price": 20.0},
+        ])
+        assert [o["price"] for o in kept_20] == [399.0]
+        assert "[PRICE_OUTLIER_REJECTED]" in caplog.text
+
+        caplog.clear()
+        kept_10 = filter_offers_by_price_sanity([
+            {"store_id": "hiraoka", "price": 2000.0},
+            {"store_id": "curacao", "price": 10.0},
+        ])
+        assert [o["price"] for o in kept_10] == [2000.0]
+        assert "[PRICE_OUTLIER_REJECTED]" in caplog.text
+
+        # Techo superior 1.65x intacto
+        caplog.clear()
+        kept_upper = filter_offers_by_price_sanity([
+            {"store_id": "falabella", "price": 1000.0},
+            {"store_id": "tottus", "price": 1000.0},
+            {"store_id": "hiraoka", "price": 1000.0},
+            {"store_id": "ripley", "price": 1700.0},
+        ])
+        assert [o["store_id"] for o in kept_upper] == ["falabella", "tottus", "hiraoka"]
+        assert "[PRICE_OUTLIER_REJECTED]" in caplog.text
 
 
 @pytest.mark.asyncio

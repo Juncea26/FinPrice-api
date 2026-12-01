@@ -8,7 +8,7 @@ Implementa:
    almacenamiento en corpus completo, pulgadas con tolerancia comercial en tablets/laptops y exactitud en TVs,
    conectividad Wi-Fi vs Cellular/5G y 5G vs 4G).
 2. filter_offers_by_price_sanity(offers) -> List[Dict[str, Any]]
-   Filtro estadístico de cordura de precio (0.55 <= price / median_price <= 1.65).
+   Filtro estadístico de cordura de precio (0.10 <= price / median_price <= 1.65).
 3. UniversalProductResolver
    Motor asíncrono que resuelve cualquier producto en las 8 tiendas del retail peruano
    usando consultas en cascada (specific_query -> broad_model_query), resolución de variantes
@@ -47,6 +47,7 @@ from app.collectors.url_utils import (
     build_store_search_url,
     canonicalize_store_url,
 )
+from app.collectors.validators import PRICE_OUTLIER_MIN_RATIO
 
 logger = get_logger("collectors.universal_matcher")
 
@@ -882,9 +883,9 @@ def match_product_universal(target_product: Any, candidate_page_data: Any) -> bo
 
 def filter_offers_by_price_sanity(offers: Sequence[Any]) -> List[Any]:
     """
-    Regla 6: Filtro Estadístico de Cordura de Precio (0.55 <= price / median_price <= 1.65).
-    Descarta accesorios o errores de parseo cuyo precio se desvíe fuera del rango estadístico
-    respecto a la mediana de las tiendas verificadas.
+    Regla 6: Filtro Estadístico de Cordura de Precio (0.10 <= price / median_price <= 1.65).
+    Permite descuentos reales hasta 90% off y descarta anomalías extremas (< 10%) o sobreprecios
+    (> 1.65x) respecto a la referencia de las tiendas verificadas.
     """
     if not offers:
         return []
@@ -906,17 +907,17 @@ def filter_offers_by_price_sanity(offers: Sequence[Any]) -> List[Any]:
     prices = [_get_p(o) for o in valid]
     reference_price = max(prices) if len(prices) == 2 else float(statistics.median(prices))
 
-    min_allowed = reference_price * 0.55
+    min_allowed = reference_price * PRICE_OUTLIER_MIN_RATIO
     max_allowed = reference_price * 1.65
 
     filtered: List[Any] = []
     for off in valid:
         p = _get_p(off)
         s_id = _get_store(off)
-        if p < min_allowed or p > max_allowed:
+        if (p + 1e-9) < min_allowed or p > max_allowed:
             logger.warning(
                 f"[PRICE_OUTLIER_REJECTED] {s_id}: S/ {p} fuera de rango de cordura "
-                f"[0.55x={min_allowed:.2f}, 1.65x={max_allowed:.2f}] vs mediana S/ {reference_price:.2f}"
+                f"[{PRICE_OUTLIER_MIN_RATIO:.2f}x={min_allowed:.2f}, 1.65x={max_allowed:.2f}] vs mediana S/ {reference_price:.2f}"
             )
             continue
         filtered.append(off)
@@ -1065,7 +1066,7 @@ class UniversalProductResolver:
         """
         Evalúa concurrentemente las tiendas configuradas o las 8 tiendas del retail peruano,
         validando cada candidato sobre su corpus completo (match_product_universal)
-        y aplicando el filtro de cordura de precios (0.55 <= price / median <= 1.65).
+        y aplicando el filtro de cordura de precios (0.10 <= price / median <= 1.65).
         """
         direct_urls: Dict[str, str] = target_product.get("store_urls") or {}
         if stores_to_check is not None:
