@@ -5575,6 +5575,410 @@ async def test_catalog_promoter_preclustering_by_gtin_and_mpn_with_strict_guardr
     await test_engine.dispose()
 
 
+def test_canonical_classification_plus_vs_combo_and_category_purity():
+    from app.collectors.category_registry import (
+        infer_tech_category,
+        is_valid_product_for_category,
+    )
+    from app.collectors.tech_normalizer import (
+        _strip_bundles_and_colors,
+        build_canonical_product_signature,
+        build_structured_match_key,
+        extract_variant_profile,
+        is_strict_tech_product,
+    )
+
+    # 1) Distinción '+' como Plus de modelo vs separador de combo
+    for title in (
+        "Redmi Note 17 Pro+",
+        "Redmi Note 17 Pro + 256GB",
+        "Samsung Galaxy S25+ 256GB",
+        "Apple iPhone 15+ 128GB",
+    ):
+        assert _strip_bundles_and_colors(title, category="celulares") == title
+        prof = extract_variant_profile(title, category="celulares")
+        assert "plus" in prof["modifiers"]
+        assert infer_tech_category(title) == "celulares"
+
+    assert _strip_bundles_and_colors("Samsung Galaxy Tab S10+ 256GB", category="tablets") == "Samsung Galaxy Tab S10+ 256GB"
+    assert "plus" in extract_variant_profile("Samsung Galaxy Tab S10+ 256GB", category="tablets")["modifiers"]
+    assert infer_tech_category("Samsung Galaxy Tab S10+ 256GB") == "tablets"
+
+    # Pro+ y Pro + 256GB deben normalizar idéntico y separarse de Pro sin Plus
+    sig_pro_plus_a = build_canonical_product_signature("Celular Xiaomi Redmi Note 17 Pro+ 256GB", "Xiaomi", category="celulares")
+    sig_pro_plus_b = build_canonical_product_signature("Celular Xiaomi Redmi Note 17 Pro + 256GB", "Xiaomi", category="celulares")
+    sig_pro_plain = build_canonical_product_signature("Celular Xiaomi Redmi Note 17 Pro 256GB", "Xiaomi", category="celulares")
+    assert sig_pro_plus_a == sig_pro_plus_b
+    assert sig_pro_plus_a != sig_pro_plain
+    assert build_structured_match_key("Celular Xiaomi Redmi Note 17 Pro+ 256GB", "Xiaomi", category="celulares") == (
+        build_structured_match_key("Celular Xiaomi Redmi Note 17 Pro + 256GB", "Xiaomi", category="celulares")
+    )
+
+    # Pro + 256GB + Redmi Buds conserva Plus + 256GB y recorta únicamente el regalo '+ Redmi Buds'
+    assert _strip_bundles_and_colors("Redmi Note 17 Pro + 256GB + Redmi Buds", category="celulares") == "Redmi Note 17 Pro + 256GB"
+    assert infer_tech_category("Redmi Note 17 Pro + 256GB + Redmi Buds") == "celulares"
+
+    # Celular + complemento siempre gana Smartphones y nunca cae en Audífonos
+    assert infer_tech_category("Celular Xiaomi REDMI Note 17 256GB + REDMI Buds") == "celulares"
+    assert is_valid_product_for_category("Celular Xiaomi REDMI Note 17 256GB + REDMI Buds", "celulares") is True
+
+    # 2) Jerarquía y reglas negativas por categoría
+    assert infer_tech_category("Cargador Motorola TurboPower 68W USB-C") == "accesorios_pc"
+    assert infer_tech_category("Charger Motorola 33W") == "accesorios_pc"
+    assert is_valid_product_for_category("Cargador Motorola TurboPower 68W USB-C", "audifonos") is False
+    assert is_valid_product_for_category("Cargador Motorola TurboPower 68W USB-C", "celulares") is False
+
+    assert infer_tech_category('Televisor JVC 40" QLED FHD Roku TV') == "televisores"
+    assert infer_tech_category('Smart TV JVC 50" 4K Roku') == "televisores"
+    assert is_valid_product_for_category('Televisor JVC 40" QLED FHD Roku TV', "smart_home") is False
+    assert infer_tech_category("Reproductor Streaming Roku Express 4K") == "smart_home"
+
+    assert infer_tech_category("Proyector Xiaomi Smart Projector L1") == "televisores"
+    assert is_strict_tech_product("Proyector Xiaomi Smart Projector L1", category="televisores") is True
+    assert is_valid_product_for_category("Proyector Xiaomi Smart Projector L1", "monitores") is False
+
+    assert infer_tech_category("Estabilizador DJI Osmo Mobile 6 para Celular") == "camaras"
+    assert infer_tech_category("Gimbal Zhiyun Smooth 5S Smartphone") == "camaras"
+    assert is_valid_product_for_category("Estabilizador DJI Osmo Mobile 6 para Celular", "accesorios_pc") is False
+    assert is_valid_product_for_category("Estabilizador DJI Osmo Mobile 6 para Celular", "celulares") is False
+    assert infer_tech_category("Estabilizador Forza FVR-1202 1200VA 8 Tomas") == "accesorios_pc"
+
+    # Pureza de Audífonos, Monitores y Smart Home
+    assert is_valid_product_for_category("Funda Silicona para AirPods Pro", "audifonos") is False
+    assert is_valid_product_for_category("Cable USB-C Anker 100W", "audifonos") is False
+    assert is_valid_product_for_category("Parlante JBL Flip 6 Bluetooth", "audifonos") is False
+    assert is_valid_product_for_category("Audifonos con cable Sony MDR-EX15LP", "audifonos") is True
+    assert is_valid_product_for_category("Brazo Soporte para Monitor 27 Pulgadas", "monitores") is False
+    assert infer_tech_category("Aspiradora Robot Xiaomi Vacuum S20") == "smart_home"
+    assert infer_tech_category("Purificador de Aire Inteligente Xiaomi HEPA") == "smart_home"
+    assert is_strict_tech_product("Purificador de Aire Inteligente Xiaomi HEPA", category="smart_home") is True
+
+
+def test_category_crawler_specs_text_and_reclassification(tmp_path):
+    from sqlalchemy import create_engine, inspect, text
+    from app.collectors.category_crawler import parse_category_listing_page
+    from app.collectors.category_registry import get_category_spec
+    from app.core.database import _ensure_new_columns
+
+    # 1) Migración idempotente agrega specs_text a store_listings
+    db_file = tmp_path / "legacy_specs_migration.db"
+    engine = create_engine(f"sqlite:///{db_file}")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE store_listings ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "store VARCHAR(32) NOT NULL, "
+                "store_sku VARCHAR(128) NOT NULL, "
+                "url VARCHAR(1024) NOT NULL, "
+                "title VARCHAR(512) NOT NULL, "
+                "category VARCHAR(64) NOT NULL, "
+                "price FLOAT NOT NULL)"
+            )
+        )
+        _ensure_new_columns(conn)
+        _ensure_new_columns(conn)
+    cols = {c["name"] for c in inspect(engine).get_columns("store_listings")}
+    assert "specs_text" in cols and "gtin" in cols and "mpn" in cols
+    engine.dispose()
+
+    # 2) Captura de RAM desde JSON de tarjeta en specs_text + reclasificación automática en categoría
+    fala_payload = {
+        "props": {
+            "pageProps": {
+                "results": [
+                    {
+                        "productId": "149555111",
+                        "displayName": "Celular Samsung Galaxy A07S 64GB",
+                        "brand": "SAMSUNG",
+                        "url": "https://www.falabella.com.pe/falabella-pe/product/149555111/galaxy-a07s",
+                        "topSpecifications": ["Memoria RAM: 4 GB", "Capacidad: 64 GB"],
+                        "prices": [{"type": "internetPrice", "price": ["499"]}],
+                        "availability": {"isAvailable": True},
+                    },
+                    {
+                        "productId": "149555222",
+                        "displayName": "Proyector Xiaomi Smart Projector L1",
+                        "brand": "XIAOMI",
+                        "url": "https://www.falabella.com.pe/falabella-pe/product/149555222/proyector-xiaomi",
+                        "prices": [{"type": "internetPrice", "price": ["999"]}],
+                        "availability": {"isAvailable": True},
+                    },
+                    {
+                        "productId": "149555333",
+                        "displayName": 'Televisor JVC 40" QLED FHD Roku TV',
+                        "brand": "JVC",
+                        "url": "https://www.falabella.com.pe/falabella-pe/product/149555333/tv-jvc-roku",
+                        "prices": [{"type": "internetPrice", "price": ["799"]}],
+                        "availability": {"isAvailable": True},
+                    },
+                ]
+            }
+        }
+    }
+    html = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(fala_payload)}</script>'
+    parsed_mon = parse_category_listing_page(
+        store="falabella",
+        html_or_json=html,
+        page_url="https://www.falabella.com.pe/falabella-pe/category/cat40695/Monitores",
+        category_spec=get_category_spec("monitores"),
+    )
+    by_sku = {it.store_sku: it for it in parsed_mon.listings}
+    assert by_sku["149555111"].category == "celulares"
+    assert by_sku["149555111"].specs_text is not None
+    assert "4 gb" in by_sku["149555111"].specs_text.lower()
+    assert by_sku["149555222"].category == "televisores"
+    assert by_sku["149555333"].category == "televisores"
+
+    # VTEX tarjeta en /audifonos que en realidad es Celular + Redmi Buds y Cargador Motorola
+    vtex_payload = [
+        {
+            "productId": "701",
+            "productName": "Celular Xiaomi REDMI Note 17 256GB + REDMI Buds",
+            "brand": "Xiaomi",
+            "linkText": "celular-xiaomi-redmi-note-17-256gb-redmi-buds",
+            "allSpecifications": ["Memoria RAM", "Almacenamiento"],
+            "Memoria RAM": ["8 GB"],
+            "Almacenamiento": ["256 GB"],
+            "items": [
+                {
+                    "itemId": "7011",
+                    "sellers": [{"sellerId": "1", "commertialOffer": {"Price": 999.0, "AvailableQuantity": 5, "IsAvailable": True}}],
+                }
+            ],
+        },
+        {
+            "productId": "702",
+            "productName": "Cargador Motorola TurboPower 68W USB-C",
+            "brand": "Motorola",
+            "linkText": "cargador-motorola-turbopower-68w",
+            "items": [
+                {
+                    "itemId": "7021",
+                    "sellers": [{"sellerId": "1", "commertialOffer": {"Price": 89.0, "AvailableQuantity": 5, "IsAvailable": True}}],
+                }
+            ],
+        },
+        {
+            "productId": "703",
+            "productName": "Estabilizador DJI Osmo Mobile 6 para Celular",
+            "brand": "DJI",
+            "linkText": "estabilizador-dji-osmo-mobile-6",
+            "items": [
+                {
+                    "itemId": "7031",
+                    "sellers": [{"sellerId": "1", "commertialOffer": {"Price": 549.0, "AvailableQuantity": 3, "IsAvailable": True}}],
+                }
+            ],
+        },
+    ]
+    parsed_vtex = parse_category_listing_page(
+        store="metro",
+        html_or_json=json.dumps(vtex_payload),
+        page_url="https://www.metro.pe/api/catalog_system/pub/products/search/tecnologia/audio/audifonos",
+        category_spec=get_category_spec("audifonos"),
+    )
+    by_vtex_sku = {it.store_sku: it for it in parsed_vtex.listings}
+    assert by_vtex_sku["7011"].category == "celulares"
+    assert by_vtex_sku["7011"].specs_text and "8 gb" in by_vtex_sku["7011"].specs_text.lower()
+    assert by_vtex_sku["7021"].category == "accesorios_pc"
+    assert by_vtex_sku["7031"].category == "camaras"
+
+
+@pytest.mark.asyncio
+async def test_catalog_promoter_missing_ram_smartphone_merge_and_migration(tmp_path):
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.orm import selectinload
+
+    from app.collectors.catalog_promoter import promote_store_listings, reclassify_stored_categories
+    from app.core.database import Base
+    from app.models.entities import ProductEntity, StoreListing
+
+    db_file = tmp_path / "ram_fallback_and_reclass.db"
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    SessionMaker = async_sessionmaker(bind=test_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with SessionMaker() as session:
+        # Producto auto_* existente mal clasificado en Smart Home para verificar migración automática
+        legacy_tv = ProductEntity(
+            id="auto_legacy_jvc_roku",
+            title='Televisor JVC 40" QLED FHD Roku TV',
+            category="Smart Home",
+            brand="JVC",
+            best_price=799.0,
+            original_price=999.0,
+            best_store_name="Falabella",
+            best_store_url="https://www.falabella.com.pe/falabella-pe/product/111/jvc-roku",
+            discount_percentage=20,
+            available_stores_count=1,
+            image_url="https://media.falabella.com.pe/111.jpg",
+        )
+        session.add(legacy_tv)
+
+        session.add_all(
+            [
+                # A) Caso inequívoco: A07S 64GB (sin RAM ni specs) + A07S 64GB 4GB RAM -> deben fusionarse
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_A07S_NORAM",
+                    category="celulares",
+                    title="Celular Samsung Galaxy A07S 64GB Negro",
+                    brand="Samsung",
+                    price=489.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/8001/a07s",
+                    image_url="https://media.falabella.com.pe/8001.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="ripley",
+                    store_sku="R_A07S_4GB",
+                    category="celulares",
+                    title="Smartphone Samsung Galaxy A07S 64GB 4GB RAM Plata",
+                    brand="Samsung",
+                    price=499.0,
+                    url="https://simple.ripley.com.pe/smartphone-samsung-a07s-2008001p",
+                    image_url="https://rimage.ripley.com.pe/8001.jpg",
+                    in_stock=True,
+                ),
+                # B) Caso ambiguo: A56 5G 256GB (sin RAM) con 8GB y 12GB existentes -> deben mantenerse separados
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_A56_NORAM",
+                    category="celulares",
+                    title="Celular Samsung Galaxy A56 5G 256GB",
+                    brand="Samsung",
+                    price=1599.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/8010/a56",
+                    image_url="https://media.falabella.com.pe/8010.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="ripley",
+                    store_sku="R_A56_8GB",
+                    category="celulares",
+                    title="Celular Samsung Galaxy A56 5G 256GB 8GB",
+                    brand="Samsung",
+                    price=1649.0,
+                    url="https://simple.ripley.com.pe/samsung-a56-8gb-2008010p",
+                    image_url="https://rimage.ripley.com.pe/8010.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="hiraoka",
+                    store_sku="H_A56_12GB",
+                    category="celulares",
+                    title="Celular Samsung Galaxy A56 5G 256GB 12GB",
+                    brand="Samsung",
+                    price=1799.0,
+                    url="https://hiraoka.com.pe/samsung-a56-12gb",
+                    image_url="https://hiraoka.com.pe/media/8010.jpg",
+                    in_stock=True,
+                ),
+                # C) Listings mal clasificados en BD -> reclasificación automática en arranque/promoción
+                StoreListing(
+                    store="tottus",
+                    store_sku="T_JVC_ROKU",
+                    category="smart_home",
+                    title='Televisor JVC 40" QLED FHD Roku TV',
+                    brand="JVC",
+                    price=799.0,
+                    url="https://www.tottus.com.pe/tottus-pe/articulo/8020/tv-jvc-roku",
+                    image_url="https://media.falabella.com.pe/8020.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="efe",
+                    store_sku="E_NOTE17_BUDS",
+                    category="audifonos",
+                    title="Celular Xiaomi REDMI Note 17 256GB + REDMI Buds",
+                    brand="Xiaomi",
+                    price=1099.0,
+                    specs_text="Memoria RAM: 8 GB, Memoria Interna: 256 GB",
+                    url="https://www.efe.com.pe/redmi-note-17-buds.html",
+                    image_url="https://www.efe.com.pe/media/note17.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="curacao",
+                    store_sku="C_DJI_OSMO",
+                    category="accesorios_pc",
+                    title="Estabilizador DJI Osmo Mobile 6 para Celular",
+                    brand="DJI",
+                    price=549.0,
+                    url="https://www.lacuracao.pe/dji-osmo-mobile-6.html",
+                    image_url="https://www.lacuracao.pe/media/osmo6.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="wong",
+                    store_sku="W_MOTO_CHARGER",
+                    category="audifonos",
+                    title="Cargador Motorola TurboPower 68W USB-C",
+                    brand="Motorola",
+                    price=89.0,
+                    url="https://www.wong.pe/cargador-motorola-68w/p",
+                    image_url="https://www.wong.pe/media/charger68.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="metro",
+                    store_sku="M_PROJ_XIAOMI",
+                    category="monitores",
+                    title="Proyector Xiaomi Smart Projector L1",
+                    brand="Xiaomi",
+                    price=999.0,
+                    url="https://www.metro.pe/proyector-xiaomi-l1/p",
+                    image_url="https://www.metro.pe/media/proj_l1.jpg",
+                    in_stock=True,
+                ),
+            ]
+        )
+        await session.commit()
+
+        # 1) Migración automática ligera en arranque corrige store_listings y auto_* products
+        reclass_res = await reclassify_stored_categories(session)
+        assert reclass_res["listings_updated"] == 5
+        assert reclass_res["products_updated"] == 1
+        await session.refresh(legacy_tv)
+        assert legacy_tv.category == "TVs"
+
+        # 2) Promoción completa verifica merge de A07S, separación de A56 y categorías finales
+        await promote_store_listings(session)
+        products = (
+            await session.execute(
+                select(ProductEntity).options(selectinload(ProductEntity.store_offers))
+            )
+        ).scalars().all()
+
+        def _offers_set(prod):
+            return {(o.store_id, o.price) for o in prod.store_offers}
+
+        # Galaxy A07S 64GB sin RAM + 4GB RAM se fusionan en 1 solo producto en Smartphones
+        a07s_prod = next(p for p in products if ("falabella", 489.0) in _offers_set(p))
+        assert _offers_set(a07s_prod) == {("falabella", 489.0), ("ripley", 499.0)}
+        assert a07s_prod.category == "Smartphones"
+
+        # Galaxy A56 5G 256GB (sin RAM) NO se mezcla con 8GB ni con 12GB -> 3 productos separados
+        p_a56_noram = next(p for p in products if ("falabella", 1599.0) in _offers_set(p))
+        p_a56_8gb = next(p for p in products if ("ripley", 1649.0) in _offers_set(p))
+        p_a56_12gb = next(p for p in products if ("hiraoka", 1799.0) in _offers_set(p))
+        assert len({p_a56_noram.id, p_a56_8gb.id, p_a56_12gb.id}) == 3
+
+        # Categorías finales corregidas en products
+        assert next(p for p in products if ("tottus", 799.0) in _offers_set(p)).category == "TVs"
+        assert next(p for p in products if ("metro", 999.0) in _offers_set(p)).category == "TVs"
+        assert next(p for p in products if ("efe", 1099.0) in _offers_set(p)).category == "Smartphones"
+        assert next(p for p in products if ("curacao", 549.0) in _offers_set(p)).category == "Cámaras"
+        assert next(p for p in products if ("wong", 89.0) in _offers_set(p)).category == "Accesorios PC"
+
+    await test_engine.dispose()
+
+
+
 
 
 

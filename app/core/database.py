@@ -252,9 +252,12 @@ def _ensure_new_columns(sync_conn) -> None:
                 sync_conn.execute(text("ALTER TABLE store_listings ADD COLUMN gtin VARCHAR(32)"))
             if "mpn" not in listing_cols:
                 sync_conn.execute(text("ALTER TABLE store_listings ADD COLUMN mpn VARCHAR(64)"))
+            if "specs_text" not in listing_cols:
+                sync_conn.execute(text("ALTER TABLE store_listings ADD COLUMN specs_text TEXT"))
         else:
             sync_conn.execute(text("ALTER TABLE store_listings ADD COLUMN IF NOT EXISTS gtin VARCHAR(32)"))
             sync_conn.execute(text("ALTER TABLE store_listings ADD COLUMN IF NOT EXISTS mpn VARCHAR(64)"))
+            sync_conn.execute(text("ALTER TABLE store_listings ADD COLUMN IF NOT EXISTS specs_text TEXT"))
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_store_listings_gtin ON store_listings (gtin)"))
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_store_listings_mpn ON store_listings (mpn)"))
 

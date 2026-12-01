@@ -458,20 +458,52 @@ def normalize_memory_and_storage(text: str) -> str:
         return ""
     out = strip_accents_lower(text)
 
+    _model_prefix_before_plus = {
+        "iphone", "note", "redmi", "xiaomi", "pixel", "oneplus", "honor",
+        "tab", "pad", "ipad", "galaxy", "moto", "edge", "magic", "poco",
+        "realme", "reno", "find",
+    }
+
+    def _should_skip_model_plus(prefix_start: int, src: str, ram_val: int, has_ram_unit: bool, sep_tok: str) -> bool:
+        if ram_val not in VALID_RAM_NUMS_GB:
+            return True
+        if sep_tok == "+" and not has_ram_unit:
+            prev_words = src[:prefix_start].rstrip().split()
+            if prev_words and prev_words[-1] in _model_prefix_before_plus:
+                return True
+        return False
+
     # 1. Combos RAM/Storage con '+', '/' o '-' antes de expandir '+' a 'plus'
+    def _repl_ram_stor(m: re.Match[str], src: str) -> str:
+        ram_val = int(m.group(1))
+        has_unit = bool((m.group(2) or "").strip())
+        sep_tok = m.group(3)
+        if _should_skip_model_plus(m.start(), src, ram_val, has_unit, sep_tok):
+            return m.group(0)
+        unit_s = "tb" if "tb" in m.group(5) else "gb"
+        return f" {ram_val}gb {m.group(4)}{unit_s} "
+
     out = re.sub(
-        r"\b(\d{1,2})\s*(?:gb|g)?(?:\s*ram)?\s*[+/]\s*(\d{2,4})\s*(gb|g|tb)(?:\s*(?:rom|ssd|ufs))?\b",
-        lambda m: f" {m.group(1)}gb {m.group(2)}{'tb' if 'tb' in m.group(3) else 'gb'} ",
+        r"\b(\d{1,2})\s*((?:gb|g)?(?:\s*ram)?)\s*([+/])\s*(\d{2,4})\s*(gb|g|tb)(?:\s*(?:rom|ssd|ufs))?\b",
+        lambda m, _src=out: _repl_ram_stor(m, _src),
         out,
     )
     out = re.sub(
-        r"\b(\d{1,2})\s*(?:gb|g)?(?:\s*ram)?\s*[+/]\s*(\d)\s*(tb)(?:\s*(?:rom|ssd))?\b",
-        lambda m: f" {m.group(1)}gb {m.group(2)}tb ",
+        r"\b(\d{1,2})\s*((?:gb|g)?(?:\s*ram)?)\s*([+/])\s*(\d)\s*(tb)(?:\s*(?:rom|ssd))?\b",
+        lambda m, _src=out: (
+            m.group(0)
+            if _should_skip_model_plus(m.start(), _src, int(m.group(1)), bool((m.group(2) or "").strip()), m.group(3))
+            else f" {int(m.group(1))}gb {m.group(4)}tb "
+        ),
         out,
     )
     out = re.sub(
-        r"\b(2|3|4|6|8|12|16|24|32)\s*[+/]\s*(32|64|128|256|512|1024|2048)\b",
-        r" \1gb \2gb ",
+        r"\b(2|3|4|6|8|12|16|24|32)\s*([+/])\s*(32|64|128|256|512|1024|2048)\b",
+        lambda m, _src=out: (
+            m.group(0)
+            if _should_skip_model_plus(m.start(), _src, int(m.group(1)), False, m.group(2))
+            else f" {m.group(1)}gb {m.group(3)}gb "
+        ),
         out,
     )
     out = re.sub(
@@ -513,24 +545,69 @@ def normalize_memory_and_storage(text: str) -> str:
     return re.sub(r"\s+", " ", out).strip()
 
 
+_PLUS_SECONDARY_ITEMS_PATTERN = (
+    r"buds|freebuds|airpods|aud[ií]fonos?|auriculares?|earbuds|headset|headphone|"
+    r"watch|smartwatch|reloj|band|smartband|mochila|malet[ií]n|mouse|rat[oó]n|"
+    r"teclado|keyboard|parlante|altavoz|bocina|soundbar|cargador|charger|"
+    r"funda|case|carcasa|estuche|cover|folio|book\s*cover|mica|protector|"
+    r"l[aá]piz|pencil|pen|stylus|impresora|power\s*bank|powerbank|bater[ií]a|"
+    r"combo|pack|tags?|regalo|gratis|hph|soporte|tr[ií]pode"
+)
+_PLUS_BRIDGE_WORD_PATTERN = (
+    r"(?:un|una|el|la|los|las|de|regalo|gratis|smart|mi|redmi|xiaomi|galaxy|samsung|"
+    r"apple|huawei|honor|motorola|moto|sony|jbl|bose|logitech|lenovo|hp|asus|acer|"
+    r"epson|canon|original|inal[aá]mbric[oa]s?|bluetooth|bt|wireless|gaming|gamer|"
+    r"mini|port[aá]til|usb|tipo|c|s|book|slim|free|eco|true|active)"
+)
+_PLUS_COMBO_LOOKAHEAD_RE = re.compile(
+    rf"^(?:{_PLUS_BRIDGE_WORD_PATTERN}\s+){{0,3}}(?:{_PLUS_SECONDARY_ITEMS_PATTERN})\b",
+    flags=re.IGNORECASE,
+)
+
+
 def normalize_plus_tokens(text: str) -> str:
     """
-    Convierte '+' de variante de modelo ('Pro+', 'A11+', 'S24+') en ' plus ',
-    preservando resoluciones ('FHD+', 'Copilot+') y regalos de bundle ('+ Funda').
+    Convierte '+' de variante de modelo ('Pro+', 'Pro + 256GB', 'S25+', 'Tab S10+', '15+')
+    en ' plus ', preservando resoluciones ('FHD+', 'Copilot+') y limpiando '+' de combo ('+ Redmi Buds', '+ Mouse').
     Nota: debe llamarse después de normalize_memory_and_storage para no alterar '12+512GB'.
     """
     if not text:
         return ""
     out = str(text)
     out = re.sub(r"(?i)\b(fhd|qhd|uhd|hd|wxga|wqhd|hdr10|hdr|dolby|copilot)\s*\+", r"\1 ", out)
-    out = re.sub(
-        r"(?i)\+\s*(?=(?:funda|case|folio|cargador|audifonos?|mochila|mouse|cover|soundbar|maletin|teclado|lapiz|pen|stylus|combo|pack|tags?|regalo|hph|watch|buds)\b)",
-        " ",
-        out,
-    )
-    out = re.sub(r"(?i)\b(pro|note|tab|pad|s\d+|a\d+|g\d+|moto|magic|fold|flip)\s*\+", r"\1 plus ", out)
-    out = re.sub(r"\+", " plus ", out)
-    return re.sub(r"\s+", " ", out).strip()
+
+    res_chars: List[str] = []
+    n = len(out)
+    for i, ch in enumerate(out):
+        if ch != "+":
+            res_chars.append(ch)
+            continue
+        rest = strip_accents_lower(out[i + 1 :].lstrip())
+        attached_left = i > 0 and not out[i - 1].isspace()
+        left_tok = ""
+        if i > 0:
+            prev_part = strip_accents_lower(out[:i]).rstrip()
+            left_tok = prev_part.split()[-1] if prev_part else ""
+        is_model_token_left = bool(
+            re.fullmatch(
+                r"(?:pro|note|tab|pad|edge|fold|flip|magic|moto|[a-z]+\d+|\d{1,2})",
+                left_tok,
+            )
+        )
+        is_combo_target = bool(_PLUS_COMBO_LOOKAHEAD_RE.match(rest))
+        if is_combo_target and not (attached_left and is_model_token_left):
+            res_chars.append(" ")
+            continue
+        if is_model_token_left and (
+            attached_left
+            or not re.fullmatch(r"\d{1,2}", left_tok)
+            or re.match(r"^(?:$|\d{2,4}(?:gb|tb)\b|[45]g\b|dual\b|esim\b|chip\b|lte\b)", rest)
+        ):
+            res_chars.append(" plus ")
+            continue
+        res_chars.append(" ")
+
+    return re.sub(r"\s+", " ", "".join(res_chars)).strip()
 
 
 def expand_retail_abbreviations(text: str) -> str:
@@ -842,16 +919,17 @@ _PERIPHERAL_COMBO_PREFIX_TOKENS: Tuple[str, ...] = (
 )
 
 _BUNDLE_PAT_RE = re.compile(
-    r"\s*(?P<conn>\+|\bcon\b|\bincluye\b)\s*"
-    r"(?P<item>funda|case|folio|book\s*cover|cargador|audifonos?(?:\s+inalambricos?)?|mochila|mouse|cover|"
-    r"soundbar|maletin|teclado|lapiz|pen|stylus|combo|pack|tags?|regalo|hph|watch|buds)\b(?P<tail>.*)$",
+    rf"(?P<conn>\+|\bcon\b|\bincluye\b|\bde\s+regalo\b|\bregalo\b|(?<=\S)\s+\bcombo\b)\s*"
+    rf"(?P<bridge>(?:{_PLUS_BRIDGE_WORD_PATTERN}\s+){{0,3}})"
+    rf"(?P<item>{_PLUS_SECONDARY_ITEMS_PATTERN})\b(?P<tail>.*)$",
     flags=re.IGNORECASE,
 )
 
 
 def _strip_bundles_and_colors(text: str, category: str = "") -> str:
     """
-    Recorta regalos de bundle agregados (`+ Funda`, `con Audífonos`, etc.), pero preserva
+    Recorta regalos/complementos de bundle reales (`+ Redmi Buds`, `+ Funda`, `con Audífonos`, etc.),
+    conservando siempre '+' de sufijo de modelo (`Pro+`, `Pro + 256GB`, `S25+`, `Tab S10+`, `15+`),
     combos reales de periféricos (`Teclado Logitech + Mouse MK470`) y packs (`+ Pack 3`).
     """
     if not text:
@@ -860,9 +938,25 @@ def _strip_bundles_and_colors(text: str, category: str = "") -> str:
     cat_low = strip_accents_lower(category or "").strip()
 
     for m in _BUNDLE_PAT_RE.finditer(raw):
+        conn_idx = m.start("conn")
+        conn_low = strip_accents_lower(m.group("conn") or "").strip()
+        prefix_raw = raw[:conn_idx].rstrip()
+        if not prefix_raw:
+            continue
+
+        prefix_low = strip_accents_lower(prefix_raw)
         item_low = strip_accents_lower(m.group("item"))
-        prefix_low = strip_accents_lower(raw[: m.start()])
         tail_low = strip_accents_lower(m.group("tail") or "")
+
+        # Nunca tratar '+' pegado a un modelo ('Pro+', 'S25+', 'Tab S10+', '15+') como separador de combo
+        if conn_low == "+":
+            attached_left = conn_idx > 0 and not raw[conn_idx - 1].isspace()
+            left_tok = prefix_low.split()[-1] if prefix_low.split() else ""
+            if attached_left and re.fullmatch(
+                r"(?:pro|note|tab|pad|edge|fold|flip|magic|moto|[a-z]+\d+|\d{1,2})",
+                left_tok,
+            ):
+                continue
 
         # Preservar combos reales de teclado + mouse (`Teclado Logitech + Mouse MK470`)
         if item_low in {"mouse", "teclado"}:
@@ -878,7 +972,7 @@ def _strip_bundles_and_colors(text: str, category: str = "") -> str:
             ):
                 continue
 
-        return raw[: m.start()].strip()
+        return prefix_raw.strip()
 
     return raw.strip()
 
@@ -1037,7 +1131,7 @@ _EXPLICIT_OEM_BRANDS: Set[str] = {
 
 _LABELED_RAM_RE = re.compile(
     r"(?:"
-    r"(?:memoria\s+ram|ram|memoria\s+unificada|memoria\s+del\s+sistema)\s*[:=\-]?\s*(\d{1,3})\s*(?:gb|g)\b"
+    r"\b(?:memoria\s+ram|ram|memoria\s+unificada|memoria\s+del\s+sistema)\s*[:=\-]?\s*(\d{1,3})\s*(?:gb|g)\b"
     r"|"
     r"\b(\d{1,3})\s*(?:gb|g)\s*(?:de\s+)?(?:memoria\s+)?(?:ram|ddr\d|lpddr\d\w*)\b"
     r")",
@@ -1046,7 +1140,7 @@ _LABELED_RAM_RE = re.compile(
 
 _LABELED_STORAGE_RE = re.compile(
     r"(?:"
-    r"(?:memoria\s+interna|almacenamiento(?:\s+interno)?|capacidad(?:\s+de\s+almacenamiento|\s+interna)?|"
+    r"\b(?:memoria\s+interna|almacenamiento(?:\s+interno)?|capacidad(?:\s+de\s+almacenamiento|\s+interna)?|"
     r"disco(?:\s+(?:duro|solido))?|ssd|rom|storage|capacidad\s+total)\s*[:=\-]?\s*(\d{1,4})\s*(gb|tb)\b"
     r"|"
     r"\b(\d{1,4})\s*(gb|tb)\s*(?:ssd|rom|nvme|ufs|emmc|almacenamiento|memoria\s+interna)\b"
@@ -1080,6 +1174,45 @@ def _coerce_specs_text(specs_text: Optional[Any]) -> str:
     else:
         raw = str(specs_text)
     return strip_expandable_memory_clauses(raw)
+
+
+def extract_ram_tokens_from_specs(specs_text: Optional[Any]) -> Set[str]:
+    """Extrae RAM únicamente de segmentos etiquetados (p. ej. 'Memoria RAM: 4 GB'), evitando almacenamiento/VRAM."""
+    clean_text = _strip_gpu_vram_tokens(_coerce_specs_text(specs_text))
+    if not clean_text:
+        return set()
+    norm_text = strip_accents_lower(clean_text)
+    found: Set[str] = set()
+    for m in _LABELED_RAM_RE.finditer(norm_text):
+        prefix_ctx = norm_text[max(0, m.start() - 16) : m.start()]
+        if re.search(r"\b(?:video|vram|grafic[oa]|gpu)\s*$", prefix_ctx):
+            continue
+        num_s = m.group(1) or m.group(2)
+        if not num_s:
+            continue
+        val = int(num_s)
+        if val in VALID_RAM_NUMS_GB and val < 64:
+            found.add(f"{val}gb")
+    return found
+
+
+def extract_storage_tokens_from_specs(specs_text: Optional[Any]) -> Set[str]:
+    """Extrae almacenamiento únicamente de segmentos etiquetados ('Memoria interna', 'Almacenamiento', 'Capacidad')."""
+    clean_text = _strip_gpu_vram_tokens(_coerce_specs_text(specs_text))
+    if not clean_text:
+        return set()
+    norm_text = strip_accents_lower(clean_text)
+    found: Set[str] = set()
+    for m in _LABELED_STORAGE_RE.finditer(norm_text):
+        prefix_ctx = norm_text[max(0, m.start() - 24) : m.start()]
+        if re.search(r"\b(?:expandible|ampliable|micro\s*sd|externa)\s*$", prefix_ctx):
+            continue
+        num_s = m.group(1) or m.group(3)
+        unit_s = (m.group(2) or m.group(4) or "").lower()
+        if not num_s or not unit_s:
+            continue
+        found.update(extract_storage_tokens(f"{int(num_s)}{unit_s}"))
+    return found
 
 
 def extract_specs_storage_and_ram(
@@ -2833,6 +2966,7 @@ def extract_variant_profile(
     url: str = "",
     category: str = "",
     brand: str = "",
+    specs_text: str = "",
 ) -> Dict[str, Any]:
     """Extrae un perfil estructurado completo de variante para validar compatibilidad estricta multi-tienda."""
     from app.collectors.spec_extractor import normalize_brand
@@ -2850,11 +2984,15 @@ def extract_variant_profile(
         w in norm_text for w in ("ssd", "microsd", "pendrive", "flash drive", "usb")
     )
     storages = extract_storage_tokens(norm_text, allow_small_external=allow_small)
+    if not storages and specs_text and cat_low in {"celulares", "laptops", "tablets", "consolas", ""}:
+        storages = extract_storage_tokens_from_specs(specs_text)
     rams = (
         extract_ram_tokens(_strip_gpu_vram_tokens(norm_text))
         if cat_low in {"celulares", "laptops", "tablets", ""}
         else set()
     )
+    if not rams and specs_text and cat_low in {"celulares", "laptops", "tablets", ""}:
+        rams = extract_ram_tokens_from_specs(specs_text)
 
     modifiers = {m for m in STRICT_MODEL_MODIFIERS if _word_in_text(m, norm_text)}
     if cat_low in {"laptops", ""} and _word_in_text("go", norm_text) and "vivobook" in norm_text:
@@ -3238,7 +3376,7 @@ _STRICT_NON_TECH_BLACKLIST_RE = re.compile(
     r"batidora|freidora|airfryer|horno|microondas|refrigeradora|frigobar|"
     r"congeladora|lavadora|secadora|cocina|encimera|campana\s+extractora|terma|"
     r"calentador|hervidor|tostadora|plancha|aire\s+acondicionado|deshumedecedor|"
-    r"purificador|sabana|toalla|almohada|edredon|colchon|mueble|escritorio|"
+    r"purificador\s+de\s+agua|sabana|toalla|almohada|edredon|colchon|mueble|escritorio|"
     r"estante|repisa|silla|sofa|mesa|velador|cama|linterna|cobertor\s+de\s+auto|"
     r"herramienta|taladro|bicicleta|trotadora|mancuerna|guitarra|ukelele|"
     # Librería, juguetes, merch, alimentos y consumibles/fundas sueltas
@@ -3285,16 +3423,16 @@ _STRICT_TECH_WHITELIST_RE = re.compile(
     r"televisor|smart\s+tv|\btv\b|qled|oled|qned|nanocell|mini[\s\-]?led|crystal\s+uhd|"
     r"impresora|multifuncional|ecotank|smart\s+tank|pixma|laserjet|deskjet|ink\s+tank|neverstop|"
     r"consola|playstation|ps5|ps4|xbox|nintendo\s+switch|switch\s+(?:2|oled|lite)|steam\s+deck|rog\s+ally|legion\s+go|dualsense|dualshock|joy[\s\-]?con|mando\s+(?:ps5|xbox|switch|gamer|inalambrico)|"
-    r"monitor|ultragear|odyssey|zenscreen|proart|"
+    r"monitor|ultragear|odyssey|zenscreen|proart|proyector|projector|videoproyector|"
     r"audifono|audifonos|auricular|auriculares|airpods|freebuds|earbuds|earphone|headphone|headset|wh[\s\-]?\d{3,4}\w*|wf[\s\-]?\d{3,4}\w*|"
     r"smartwatch|reloj\s+inteligente|apple\s+watch|watch\s+fit|watch\s+gt|garmin|amazfit|mi\s+band|smart\s+band|fitbit|"
     r"parlante|parlantes|soundbar|barra\s+de\s+sonido|minicomponente|torre\s+de\s+sonido|subwoofer|tornamesa|microfono|speaker|altavoz|bocina|"
     r"camara|gopro|instax|osmo|dron|drone|dji|webcam|camara\s+web|lente|gimbal|"
     r"disco\s+(?:duro|externo|solido)|estado\s+solido|ssd|hdd|nvme|memoria\s+usb|pendrive|flash\s+drive|micro\s*sd|sdxc|sdhc|tarjeta\s+de\s+memoria|"
     r"router|mesh|deco|repetidor|extensor\s+(?:wifi|rango)|access\s+point|switch\s+(?:ethernet|gigabit|red)|nas|adaptador\s+(?:wifi|ethernet|red|usb|hdmi)|"
-    r"teclado|keyboard|mouse|raton|hub\s+usb|docking|cargador|power\s+bank|powerbank|ups|estabilizador|supresor|tableta\s+grafica|wacom|apple\s+pencil|base\s+enfriadora|"
+    r"teclado|keyboard|mouse|raton|hub\s+usb|docking|cargador|charger|power\s+bank|powerbank|ups|estabilizador|supresor|tableta\s+grafica|wacom|apple\s+pencil|base\s+enfriadora|"
     r"alexa|echo\s+(?:dot|pop|show|spot|studio|hub)|google\s+nest|nest\s+(?:mini|hub|audio)|chromecast|apple\s+tv|fire\s+tv|roku|mi\s+tv\s+stick|"
-    r"foco\s+inteligente|ampolleta\s+inteligente|enchufe\s+inteligente|toma\s+inteligente|camara\s+(?:de\s+)?seguridad|camara\s+wifi|tapo|ezviz|imou|timbre\s+inteligente|cerradura\s+(?:digital|inteligente)|aspiradora\s+robot|robot\s+aspirador"
+    r"foco\s+inteligente|ampolleta\s+inteligente|enchufe\s+inteligente|toma\s+inteligente|camara\s+(?:de\s+)?seguridad|camara\s+wifi|tapo|ezviz|imou|timbre\s+inteligente|cerradura\s+(?:digital|inteligente)|aspiradora\s+robot|robot\s+aspirador|purificador\s+(?:de\s+aire\s+)?(?:inteligente|smart|wifi|xiaomi|hepa)"
     r")\b",
     re.I,
 )
@@ -3577,6 +3715,7 @@ def build_structured_match_key(
     brand: str = "",
     url: str = "",
     category: str = "",
+    specs_text: str = "",
 ) -> Optional[Tuple[str, ...]]:
     """
     Construye una clave de Huella Estructurada determinística por categoría (omitiendo siempre el color)
@@ -3608,8 +3747,14 @@ def build_structured_match_key(
         cpu_tier = hw.get("cpu_tier")
         if line == "macbook_neo" and not cpu_tier:
             cpu_tier = "apple_a18_pro"
-        rams = sorted(extract_ram_tokens(_strip_gpu_vram_tokens(norm_text)))
-        storages = sorted(extract_storage_tokens(norm_text))
+        rams = sorted(
+            extract_ram_tokens(_strip_gpu_vram_tokens(norm_text))
+            or (extract_ram_tokens_from_specs(specs_text) if specs_text else set())
+        )
+        storages = sorted(
+            extract_storage_tokens(norm_text)
+            or (extract_storage_tokens_from_specs(specs_text) if specs_text else set())
+        )
         screen_bucket = _canonical_laptop_screen_bucket(clean_title, norm_text)
         gpu_tok = hw.get("gpu_model") or "none"
         if line and cpu_tier and len(rams) == 1 and len(storages) == 1 and screen_bucket:
@@ -3654,8 +3799,14 @@ def build_structured_match_key(
 
     if cat_low == "celulares":
         core_key = build_model_core_key(clean_title, resolved_brand, url, cat_low)
-        stors = sorted(extract_storage_tokens(norm_text))
-        rams = sorted(extract_ram_tokens(_strip_gpu_vram_tokens(norm_text)))
+        stors = sorted(
+            extract_storage_tokens(norm_text)
+            or (extract_storage_tokens_from_specs(specs_text) if specs_text else set())
+        )
+        rams = sorted(
+            extract_ram_tokens(_strip_gpu_vram_tokens(norm_text))
+            or (extract_ram_tokens_from_specs(specs_text) if specs_text else set())
+        )
         if core_key is None or len(stors) != 1:
             return None
         conn_tok = "5g" if _word_in_text("5g", norm_text) else (
@@ -3665,8 +3816,14 @@ def build_structured_match_key(
 
     if cat_low == "tablets":
         core_key = build_model_core_key(clean_title, resolved_brand, url, cat_low)
-        stors = sorted(extract_storage_tokens(norm_text))
-        rams = sorted(extract_ram_tokens(_strip_gpu_vram_tokens(norm_text)))
+        stors = sorted(
+            extract_storage_tokens(norm_text)
+            or (extract_storage_tokens_from_specs(specs_text) if specs_text else set())
+        )
+        rams = sorted(
+            extract_ram_tokens(_strip_gpu_vram_tokens(norm_text))
+            or (extract_ram_tokens_from_specs(specs_text) if specs_text else set())
+        )
         if core_key is None or len(stors) != 1:
             return None
         conn_tok = "5g" if _word_in_text("5g", norm_text) else (

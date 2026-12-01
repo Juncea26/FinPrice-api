@@ -251,6 +251,7 @@ class StoreListing(Base):
     mpn = Column(String(64), nullable=True, index=True)
     gtin = Column(String(32), nullable=True, index=True)
     ean = Column(String(32), nullable=True, index=True)
+    specs_text = Column(Text, nullable=True)
     normalized_signature = Column(String(500), nullable=False, default="", index=True)
     canonical_product_id = Column(String(80), nullable=True, index=True)
     first_seen_at = Column(DateTime, nullable=False, default=utc_now_naive)

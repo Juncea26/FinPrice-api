@@ -161,6 +161,18 @@ async def lifespan(app: FastAPI):
     async with WriterSessionLocal() as session:
         await catalog_service.purge_ghost_community_data(session)
         synced_count = await sync_and_upsert_catalog(session=session)
+        try:
+            from app.collectors.catalog_promoter import reclassify_stored_categories
+
+            reclass_stats = await reclassify_stored_categories(session=session)
+            if (reclass_stats.get("listings_updated", 0) + reclass_stats.get("products_updated", 0)) > 0:
+                logger.info(
+                    f"Migración automática de categorías en arranque: "
+                    f"listings={reclass_stats.get('listings_updated', 0)}, "
+                    f"products={reclass_stats.get('products_updated', 0)}"
+                )
+        except Exception as reclass_exc:
+            logger.warning(f"No se pudo completar reclasificación automática en startup: {reclass_exc}")
         catalog_service.invalidate_cache()
         if settings.ENABLE_INTERNAL_SCHEDULER:
             needs_catchup = await orchestrator.needs_scheduled_catchup(session)

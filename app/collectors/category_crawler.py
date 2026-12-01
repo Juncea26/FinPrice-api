@@ -28,6 +28,7 @@ from app.collectors.category_registry import (
     get_category_spec,
     get_store_category_sources,
     infer_tech_category,
+    is_valid_product_for_category,
     is_valid_storage_or_network_item,
 )
 from app.collectors.http_client import fetch_page
@@ -57,7 +58,11 @@ from app.collectors.parsers.vtex_cencosud import (
     clean_number as clean_vtex_number,
     is_vtex_1p_offer_available,
 )
-from app.collectors.spec_extractor import normalize_brand
+from app.collectors.spec_extractor import (
+    extract_node_spec_pairs,
+    format_specs_text,
+    normalize_brand,
+)
 from app.collectors.tech_normalizer import (
     _normalize_mpn,
     _strip_bundles_and_colors,
@@ -189,6 +194,7 @@ class ScrapedListing:
     mpn: Optional[str] = None
     gtin: Optional[str] = None
     ean: Optional[str] = None
+    specs_text: Optional[str] = None
     normalized_signature: str = ""
 
 
@@ -278,7 +284,8 @@ def compute_fallback_sku(store: str, url: str) -> str:
 
 
 def _clean_base_title_for_filter(title: str) -> str:
-    base = _GIFT_TAIL_RE.sub("", strip_accents_lower(title or "")).strip()
+    stripped = _strip_bundles_and_colors(strip_accents_lower(title or ""))
+    base = _GIFT_TAIL_RE.sub("", stripped).strip()
     return re.sub(r"\s+", " ", base).strip()
 
 
@@ -312,6 +319,8 @@ def _is_non_hardware_for_category(title: str, category_spec: CategorySpec) -> bo
 
 def _is_search_like_url(url: str) -> bool:
     u_low = (url or "").lower()
+    if "/api/catalog_system/pub/products/search/" in u_low:
+        return any(marker in u_low for marker in ("?ft=", "&ft=", "?q=", "&q=", "ntt="))
     return any(
         marker in u_low
         for marker in ("/search", "/buscar", "/catalogsearch/", "ntt=", "?ft=", "&ft=", "?q=", "&q=")
@@ -483,6 +492,58 @@ def _extract_factory_codes_from_dom_card(card: Optional[Tag]) -> Tuple[Optional[
     return (found_gtin, found_mpn)
 
 
+_DIRECT_SPEC_ROOT_KEYS: Tuple[str, ...] = (
+    "Memoria RAM",
+    "Memoria ram",
+    "RAM",
+    "ram",
+    "memoriaRam",
+    "Almacenamiento",
+    "Memoria Interna",
+    "Memoria interna",
+    "Capacidad",
+    "storage",
+    "memoriaInterna",
+    "Pantalla",
+    "Procesador",
+)
+
+
+def _extract_specs_text_from_json_item(
+    item: Optional[Dict[str, Any]],
+    extra_node: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Extracción ligera de specs (RAM, almacenamiento, pantalla, CPU) desde JSON de tarjeta sin HTTP extra."""
+    pairs: List[Tuple[str, str]] = []
+    for node in (item, extra_node):
+        if not isinstance(node, dict):
+            continue
+        pairs.extend(extract_node_spec_pairs(node))
+        all_specs = node.get("allSpecifications")
+        if isinstance(all_specs, list):
+            for s_name in all_specs:
+                if not isinstance(s_name, str) or not s_name.strip():
+                    continue
+                raw_val = node.get(s_name)
+                if isinstance(raw_val, list):
+                    raw_val = ", ".join(str(x).strip() for x in raw_val if x is not None and str(x).strip())
+                elif isinstance(raw_val, dict):
+                    raw_val = raw_val.get("value") or raw_val.get("label") or raw_val.get("name")
+                if raw_val is not None and isinstance(raw_val, (str, int, float)) and str(raw_val).strip():
+                    pairs.append((s_name.strip(), str(raw_val).strip()))
+        for dk in _DIRECT_SPEC_ROOT_KEYS:
+            val = node.get(dk)
+            if isinstance(val, list):
+                val = ", ".join(str(x).strip() for x in val if x is not None and str(x).strip())
+            if val is not None and isinstance(val, (str, int, float)) and str(val).strip():
+                pairs.append((dk, str(val).strip()))
+
+    if not pairs:
+        return None
+    formatted = format_specs_text(raw_pairs=pairs, max_len=500)
+    return formatted or None
+
+
 def _finalize_candidate_listing(
     *,
     store: str,
@@ -501,9 +562,10 @@ def _finalize_candidate_listing(
     explicit_mpn: Optional[str] = None,
     explicit_ean: Optional[str] = None,
     explicit_gtin: Optional[str] = None,
+    specs_text: Optional[str] = None,
 ) -> Tuple[Optional[ScrapedListing], str]:
     """
-    Aplica filtros comunes de calidad, clasificación de categoría, extracción de códigos
+    Aplica filtros comunes de calidad, clasificación de categoría canónica, extracción de códigos/specs
     y generación de `normalized_signature`. Retorna `(listing, reject_reason)`.
     """
     title = re.sub(r"\s+", " ", str(raw_title or "")).strip()
@@ -513,8 +575,6 @@ def _finalize_candidate_listing(
     if price is None or float(price) <= 0.0:
         return (None, "filtered")
     price_val = round(float(price), 2)
-    if price_val < category_spec.min_valid_price_pen:
-        return (None, "filtered")
 
     _, clean_u = canonicalize_store_url(raw_url)
     eff_url = (clean_u or raw_url or "").strip()
@@ -523,20 +583,26 @@ def _finalize_candidate_listing(
     if is_marketplace_url(store, eff_url):
         return (None, "marketplace")
 
-    if _is_non_hardware_for_category(title, category_spec):
-        return (None, "filtered")
-
-    inferred = infer_tech_category(title=title, url=eff_url, default_category=category_spec.slug)
+    inferred = infer_tech_category(title=title, url=eff_url, default_category="otros_tech")
     if is_broad_category:
         final_category = inferred if inferred != "otros_tech" else category_spec.slug
-    elif category_spec.slug == "almacenamiento_redes" and inferred not in {"almacenamiento_redes", "otros_tech"}:
+    elif _is_search_like_url(page_url):
+        if inferred not in {category_spec.slug, "otros_tech"}:
+            return (None, "filtered")
+        final_category = inferred if inferred != "otros_tech" else category_spec.slug
+    elif inferred != "otros_tech":
         final_category = inferred
     else:
-        if _is_search_like_url(page_url) and inferred not in {category_spec.slug, "otros_tech"}:
-            return (None, "filtered")
         final_category = category_spec.slug
 
-    if final_category == "almacenamiento_redes" and not is_valid_storage_or_network_item(title, eff_url):
+    final_spec = get_category_spec(final_category) or category_spec
+    if price_val < final_spec.min_valid_price_pen:
+        return (None, "filtered")
+
+    if _is_non_hardware_for_category(title, final_spec):
+        return (None, "filtered")
+
+    if not is_valid_product_for_category(title, final_category, url=eff_url):
         return (None, "filtered")
 
     if not is_strict_tech_product(title=title, category=final_category, url=eff_url, brand=raw_brand):
@@ -569,6 +635,7 @@ def _finalize_candidate_listing(
     orig_val = round(float(original_price), 2) if (original_price and float(original_price) > price_val) else price_val
     sku_val = str(raw_sku or "").strip()[:120] or compute_fallback_sku(store, eff_url)
     sig = build_listing_signature(title=full_title, brand=brand, url=eff_url, category=final_category)
+    clean_specs = re.sub(r"\s+", " ", str(specs_text or "")).strip()[:600] or None
 
     return (
         ScrapedListing(
@@ -587,6 +654,7 @@ def _finalize_candidate_listing(
             mpn=mpn_val[:64] if mpn_val else None,
             gtin=gtin_val[:32] if gtin_val else None,
             ean=ean_val[:32] if ean_val else None,
+            specs_text=clean_specs,
             normalized_signature=sig[:500],
         ),
         "",
@@ -656,6 +724,7 @@ def _extract_falabella_group_listings(
 
                     in_stock = _is_falabella_listing_in_stock(item)
                     item_gtin, item_mpn = _extract_factory_codes_from_json_item(item)
+                    item_specs_text = _extract_specs_text_from_json_item(item)
                     listing, reason = _finalize_candidate_listing(
                         store=store,
                         raw_sku=sku_id,
@@ -673,6 +742,7 @@ def _extract_falabella_group_listings(
                         explicit_mpn=item_mpn,
                         explicit_gtin=item_gtin,
                         explicit_ean=item_gtin,
+                        specs_text=item_specs_text,
                     )
                     if listing:
                         result.listings.append(listing)
@@ -910,6 +980,7 @@ def _extract_ripley_listings(
             rip_gtin, rip_mpn = _extract_factory_codes_from_json_item(item)
             if not rip_mpn and chosen_sku:
                 rip_mpn = normalize_mpn(chosen_sku)
+            rip_specs_text = _extract_specs_text_from_json_item(item)
 
             listing, reason = _finalize_candidate_listing(
                 store="ripley",
@@ -928,6 +999,7 @@ def _extract_ripley_listings(
                 explicit_mpn=rip_mpn,
                 explicit_gtin=rip_gtin,
                 explicit_ean=rip_gtin,
+                specs_text=rip_specs_text,
             )
             if listing:
                 result.listings.append(listing)
@@ -1244,6 +1316,7 @@ def _extract_vtex_listings(
             orig_1p_price: Optional[float] = None
             best_in_stock = False
             chosen_sku_id: Optional[str] = None
+            chosen_sku_item: Optional[Dict[str, Any]] = None
             chosen_ean: Optional[str] = None
             chosen_img: Optional[str] = None
             chosen_seller_name: Optional[str] = None
@@ -1291,6 +1364,7 @@ def _extract_vtex_listings(
                             best_1p_price = eff_p
                             orig_1p_price = eff_lp
                             chosen_sku_id = sku_id
+                            chosen_sku_item = sku_item
                             chosen_ean = sku_ean or chosen_ean
                             chosen_img = sku_img or chosen_img
                             chosen_seller_name = str(
@@ -1307,6 +1381,7 @@ def _extract_vtex_listings(
             vtex_gtin, vtex_mpn = _extract_factory_codes_from_json_item(item_dict)
             eff_vtex_gtin = normalize_gtin(chosen_ean) or vtex_gtin
             eff_vtex_mpn = normalize_mpn(item_dict.get("productReference")) or vtex_mpn
+            vtex_specs_text = _extract_specs_text_from_json_item(item_dict, extra_node=chosen_sku_item)
             listing, reason = _finalize_candidate_listing(
                 store=store,
                 raw_sku=chosen_sku_id or str(item_dict.get("productId") or ""),
@@ -1324,6 +1399,7 @@ def _extract_vtex_listings(
                 explicit_mpn=eff_vtex_mpn,
                 explicit_gtin=eff_vtex_gtin,
                 explicit_ean=chosen_ean or eff_vtex_gtin,
+                specs_text=vtex_specs_text,
             )
             if listing:
                 result.listings.append(listing)
@@ -1471,6 +1547,8 @@ async def upsert_store_listings(
                     existing.gtin = item.gtin[:32]
                 if item.ean or item.gtin:
                     existing.ean = (item.ean or item.gtin)[:32]
+                if item.specs_text:
+                    existing.specs_text = item.specs_text[:600]
 
                 if item.url != existing.url and item.url not in row_by_url:
                     row_by_url.pop(existing.url, None)
@@ -1499,6 +1577,7 @@ async def upsert_store_listings(
                     mpn=item.mpn[:64] if item.mpn else None,
                     gtin=item.gtin[:32] if item.gtin else None,
                     ean=(item.ean or item.gtin)[:32] if (item.ean or item.gtin) else None,
+                    specs_text=item.specs_text[:600] if item.specs_text else None,
                     normalized_signature=item.normalized_signature,
                     first_seen_at=now,
                     last_seen_at=now,

@@ -29,6 +29,7 @@ from app.collectors.category_registry import (
     CATEGORY_REGISTRY,
     get_category_spec,
     infer_tech_category,
+    is_valid_product_for_category,
     is_valid_storage_or_network_item,
     resolve_category_display_name,
 )
@@ -144,6 +145,7 @@ class _EnrichedListing:
     last_seen_at: Optional[datetime] = None
     gtins: Set[str] = field(default_factory=set)
     is_combo_or_bundle: bool = False
+    specs_text: str = ""
 
 
 _COMBO_BUNDLE_KEYWORD_RE = re.compile(r"\b(?:combo|bundle|kit)\b", flags=re.IGNORECASE)
@@ -493,6 +495,9 @@ def _enrich_raw_listing(
     else:
         return None
 
+    if not is_valid_product_for_category(title, effective_category, url=eff_url):
+        return None
+
     if effective_category == "almacenamiento_redes" and not is_valid_storage_or_network_item(title, eff_url):
         return None
 
@@ -509,6 +514,7 @@ def _enrich_raw_listing(
         return None
 
     brand = normalize_brand(raw_brand, title)
+    raw_specs_text = str(getattr(row, "specs_text", "") or "").strip()
 
     raw_orig = getattr(row, "original_price", None)
     orig_val = round(float(raw_orig), 2) if (raw_orig and float(raw_orig) > price) else round(price, 2)
@@ -563,12 +569,14 @@ def _enrich_raw_listing(
         url=eff_url,
         category=effective_category,
         brand=brand,
+        specs_text=raw_specs_text,
     )
     structured_key = build_structured_match_key(
         title=title,
         brand=brand,
         url=eff_url,
         category=effective_category,
+        specs_text=raw_specs_text,
     )
     store_parent_id = extract_store_parent_product_id(store, eff_url)
     model_core_key = build_model_core_key(
@@ -615,12 +623,32 @@ def _enrich_raw_listing(
         last_seen_at=row_last_seen,
         gtins=gtins,
         is_combo_or_bundle=is_combo,
+        specs_text=raw_specs_text,
     )
+
+
+def _smartphone_model_storage_key(
+    brand: str,
+    model_core_key: Optional[Tuple[str, str, str, str]],
+    storages: Optional[Set[str]],
+) -> Optional[Tuple[str, str, str]]:
+    """Clave `(marca, modelo_normalizado, almacenamiento_gb)` para desambiguar RAM omitida en Smartphones."""
+    if not model_core_key or len(model_core_key) < 3:
+        return None
+    cat_tok, _, core_sig, _ = model_core_key
+    if cat_tok != "celulares" or not core_sig:
+        return None
+    brand_low = strip_accents_lower(brand or "").strip()
+    stor_set = {str(s).strip().lower() for s in (storages or []) if s}
+    if not brand_low or len(stor_set) != 1:
+        return None
+    return (brand_low, core_sig, next(iter(stor_set)))
 
 
 def _match_existing_product(
     cand: _EnrichedListing,
     base_products_meta: Sequence[Dict[str, Any]],
+    catalog_rams_by_model_storage: Optional[Dict[Tuple[str, str, str], Set[str]]] = None,
 ) -> Optional[Tuple[ProductEntity, str]]:
     """
     Paso 1: Verifica si un listing coincide estrictamente con algún producto existente (`prod_*`):
@@ -648,6 +676,19 @@ def _match_existing_product(
             if (same_url or same_parent) and are_listings_variant_compatible(meta["profile"], cand.variant_profile):
                 return (meta["entity"], "url_parent_id")
 
+    cand_rams = cand.variant_profile.get("rams") or set()
+    cand_phone_group_key = _smartphone_model_storage_key(
+        cand.brand,
+        cand.model_core_key,
+        cand.variant_profile.get("storages"),
+    )
+    known_group_rams = (
+        (catalog_rams_by_model_storage or {}).get(cand_phone_group_key, set())
+        if (cand_phone_group_key and not cand_rams)
+        else set()
+    )
+    has_ambiguous_ram_variants = len(known_group_rams) >= 2
+
     # Prioridad 2: EAN/MPN o identidad/firma completa
     for meta in base_products_meta:
         if not _eligible_base(meta):
@@ -670,6 +711,9 @@ def _match_existing_product(
             ):
                 return (prod, "ean" if exact_ean else "mpn")
 
+        if has_ambiguous_ram_variants:
+            continue
+
         if (
             are_listings_variant_compatible(meta["profile"], cand.variant_profile)
             and validate_product_identity(
@@ -688,7 +732,7 @@ def _match_existing_product(
             return (prod, reason)
 
     # Prioridad 3: Absorción genérica de listing con título incompleto (sin RAM/almacenamiento) sin ambigüedad
-    if cand.is_incomplete_spec and cand.model_core_key is not None:
+    if cand.is_incomplete_spec and cand.model_core_key is not None and not has_ambiguous_ram_variants:
         c_cat, c_brand, c_core_sig, c_conn = cand.model_core_key
         incomplete_cands: List[Dict[str, Any]] = []
         for meta in base_products_meta:
@@ -718,6 +762,7 @@ def _match_existing_product(
 
 def _cluster_remaining_listings(
     items: Sequence[_EnrichedListing],
+    external_smartphone_rams: Optional[Dict[Tuple[str, str, str], Set[str]]] = None,
 ) -> Tuple[List[List[_EnrichedListing]], int]:
     """
     Paso 2: Agrupa los listings restantes mediante Union-Find validando compatibilidad mutua de
@@ -921,6 +966,83 @@ def _cluster_remaining_listings(
 
         if chosen_target is not None:
             _try_union(members_inc[0], comp_members[chosen_target][0])
+
+    # Pasada segura para Smartphones con RAM omitida en título/specs (`ram_gb=None`):
+    # solo fusiona si `(marca, modelo_normalizado, almacenamiento_gb)` tiene un único valor inequívoco de RAM en el catálogo.
+    smartphone_rams_by_group: Dict[Tuple[str, str, str], Set[str]] = {
+        k: set(v) for k, v in (external_smartphone_rams or {}).items()
+    }
+    ram_components_by_group: Dict[Tuple[str, str, str], List[int]] = {}
+    for root_id, members_idx in list(comp_members.items()):
+        for k in members_idx:
+            it_k = items[k]
+            rams_k = it_k.variant_profile.get("rams") or set()
+            if len(rams_k) != 1:
+                continue
+            g_key = _smartphone_model_storage_key(
+                it_k.brand,
+                it_k.model_core_key,
+                it_k.variant_profile.get("storages"),
+            )
+            if g_key is not None:
+                smartphone_rams_by_group.setdefault(g_key, set()).update(rams_k)
+                bucket_roots = ram_components_by_group.setdefault(g_key, [])
+                if root_id not in bucket_roots:
+                    bucket_roots.append(root_id)
+
+    for no_ram_root in list(comp_members.keys()):
+        if no_ram_root not in comp_members:
+            continue
+        members_no_ram = comp_members[no_ram_root]
+        group_keys_no_ram: Set[Tuple[str, str, str]] = set()
+        all_missing_ram_smartphones = True
+        for k in members_no_ram:
+            it_k = items[k]
+            if it_k.effective_category != "celulares" or bool(it_k.variant_profile.get("rams")):
+                all_missing_ram_smartphones = False
+                break
+            gk = _smartphone_model_storage_key(
+                it_k.brand,
+                it_k.model_core_key,
+                it_k.variant_profile.get("storages"),
+            )
+            if gk is None:
+                all_missing_ram_smartphones = False
+                break
+            group_keys_no_ram.add(gk)
+        if not all_missing_ram_smartphones or len(group_keys_no_ram) != 1:
+            continue
+
+        g_key = next(iter(group_keys_no_ram))
+        catalog_rams = smartphone_rams_by_group.get(g_key, set())
+        if len(catalog_rams) != 1:
+            continue
+
+        cand_roots = ram_components_by_group.get(g_key, [])
+        if not cand_roots:
+            continue
+
+        valid_targets: List[int] = []
+        seen_t: Set[int] = set()
+        for raw_t in cand_roots:
+            t_root = _find(raw_t)
+            if t_root == no_ram_root or t_root in seen_t or t_root not in comp_members:
+                continue
+            members_t = comp_members[t_root]
+            if _can_merge_components(members_no_ram, members_t):
+                seen_t.add(t_root)
+                valid_targets.append(t_root)
+
+        if len(valid_targets) == 1:
+            _try_union(members_no_ram[0], comp_members[valid_targets[0]][0])
+        elif len(valid_targets) > 1 and all(
+            _can_merge_components(comp_members[valid_targets[0]], comp_members[vt])
+            for vt in valid_targets[1:]
+        ):
+            anchor_idx = members_no_ram[0]
+            target_item_idxs = [comp_members[vt][0] for vt in valid_targets]
+            for t_idx in target_item_idxs:
+                _try_union(anchor_idx, t_idx)
 
     clusters: List[List[_EnrichedListing]] = []
     outliers_discarded = 0
@@ -1230,6 +1352,7 @@ async def promote_store_listings(
             is_tech_row = (
                 bool(row_title)
                 and not _NON_HARDWARE_SOFTWARE_RE.search(strip_accents_lower(row_title))
+                and is_valid_product_for_category(row_title, eff_row_cat, url=row_url)
                 and is_strict_tech_product(
                     title=row_title,
                     category=eff_row_cat,
@@ -1249,6 +1372,12 @@ async def promote_store_listings(
                 summary.reclassified_listings += 1
                 if not dry_run:
                     db_row.category = eff_row_cat
+                    db_row.normalized_signature = build_canonical_product_signature(
+                        title=row_title,
+                        brand=row_brand,
+                        url=row_url,
+                        category=eff_row_cat,
+                    )[:500]
             if bool(db_row.in_stock) and float(db_row.price or 0.0) > 0.0:
                 raw_rows.append(db_row)
 
@@ -1275,6 +1404,34 @@ async def promote_store_listings(
 
     summary.active_listings_scanned = len(raw_rows)
 
+    catalog_rams_by_model_storage: Dict[Tuple[str, str, str], Set[str]] = {}
+    for meta in base_products_meta:
+        if meta.get("cat_slug") != "celulares":
+            continue
+        m_rams = (meta.get("profile") or {}).get("rams") or set()
+        if len(m_rams) != 1:
+            continue
+        gk = _smartphone_model_storage_key(
+            meta.get("brand_low") or "",
+            meta.get("model_core_key"),
+            (meta.get("profile") or {}).get("storages"),
+        )
+        if gk is not None:
+            catalog_rams_by_model_storage.setdefault(gk, set()).update(m_rams)
+    for item in enriched:
+        if item.effective_category != "celulares":
+            continue
+        i_rams = item.variant_profile.get("rams") or set()
+        if len(i_rams) != 1:
+            continue
+        gk = _smartphone_model_storage_key(
+            item.brand,
+            item.model_core_key,
+            item.variant_profile.get("storages"),
+        )
+        if gk is not None:
+            catalog_rams_by_model_storage.setdefault(gk, set()).update(i_rams)
+
     # 3. Paso 1: Match estricto contra catálogo base existente (`prod_*`)
     remaining: List[_EnrichedListing] = []
     matched_by_base_prod: Dict[str, List[Tuple[_EnrichedListing, str]]] = {}
@@ -1282,7 +1439,11 @@ async def promote_store_listings(
     for idx_m, cand in enumerate(enriched):
         if idx_m > 0 and idx_m % 50 == 0:
             await asyncio.sleep(0.01)
-        match_res = _match_existing_product(cand, base_products_meta)
+        match_res = _match_existing_product(
+            cand,
+            base_products_meta,
+            catalog_rams_by_model_storage=catalog_rams_by_model_storage,
+        )
         if match_res is not None:
             base_prod, match_reason = match_res
             matched_by_base_prod.setdefault(base_prod.id, []).append((cand, match_reason))
@@ -1450,7 +1611,11 @@ async def promote_store_listings(
 
     # 4. Paso 2: Agrupar los listings restantes sin bloquear el event loop
     await asyncio.sleep(0.05)
-    clusters, cluster_outliers = await asyncio.to_thread(_cluster_remaining_listings, remaining)
+    clusters, cluster_outliers = await asyncio.to_thread(
+        _cluster_remaining_listings,
+        remaining,
+        catalog_rams_by_model_storage,
+    )
     await asyncio.sleep(0.05)
     summary.discarded_invalid_or_outliers += cluster_outliers
 
@@ -1714,13 +1879,20 @@ async def promote_store_listings(
             pid = str(p.id)
             if not pid.startswith("auto_") or pid in used_auto_ids:
                 continue
-            if getattr(p, "community_offers", None) or getattr(p, "community_posts", None):
-                continue
-
             p_slug = _display_to_category_slug(p.category)
             p_title = str(p.title or "").strip()
             p_brand = str(p.brand or "").strip()
             p_url = str(p.best_store_url or "").strip()
+
+            if getattr(p, "community_offers", None) or getattr(p, "community_posts", None):
+                inferred_auto = infer_tech_category(title=p_title, url=p_url, default_category="otros_tech")
+                if inferred_auto != "otros_tech":
+                    target_disp = resolve_category_display_name(inferred_auto)
+                    if target_disp and target_disp != p.category:
+                        summary.reclassified_auto_products += 1
+                        if not dry_run:
+                            p.category = target_disp
+                continue
 
             if (
                 _NON_HARDWARE_SOFTWARE_RE.search(strip_accents_lower(p_title))
@@ -1795,3 +1967,66 @@ async def promote_store_listings(
         f"total_auto={summary.total_promoted_products}"
     )
     return summary
+
+
+async def reclassify_stored_categories(session: AsyncSession) -> Dict[str, int]:
+    """
+    Re-evalúa de forma ligera las categorías en `store_listings` y productos `auto_*`
+    usando el clasificador canónico actual (preservando intactos los `prod_*` semilla).
+    """
+    listings_updated = 0
+    products_updated = 0
+
+    listing_res = await session.execute(select(StoreListing))
+    for db_row in listing_res.scalars().all():
+        row_title = re.sub(r"\s+", " ", str(db_row.title or "")).strip()
+        if not row_title:
+            continue
+        row_url = str(db_row.url or "")
+        row_cat = str(db_row.category or "").strip().lower()
+        inferred_slug = infer_tech_category(
+            title=row_title,
+            url=row_url,
+            default_category="otros_tech",
+        )
+        if inferred_slug != "otros_tech" and inferred_slug != row_cat:
+            db_row.category = inferred_slug
+            db_row.normalized_signature = build_canonical_product_signature(
+                title=row_title,
+                brand=str(db_row.brand or "").strip(),
+                url=row_url,
+                category=inferred_slug,
+            )[:500]
+            listings_updated += 1
+
+    prod_res = await session.execute(select(ProductEntity))
+    for prod in prod_res.scalars().all():
+        if not str(prod.id).startswith("auto_"):
+            continue
+        p_title = str(prod.title or "").strip()
+        if not p_title:
+            continue
+        inferred_slug = infer_tech_category(
+            title=p_title,
+            url=str(prod.best_store_url or ""),
+            default_category="otros_tech",
+        )
+        if inferred_slug != "otros_tech":
+            target_display = resolve_category_display_name(inferred_slug)
+            if target_display and target_display != prod.category:
+                prod.category = target_display
+                products_updated += 1
+
+    if listings_updated + products_updated > 0:
+        await session.commit()
+        try:
+            from app.services.catalog_service import catalog_service
+
+            catalog_service.invalidate_cache()
+        except Exception:
+            pass
+
+    return {
+        "listings_updated": listings_updated,
+        "products_updated": products_updated,
+    }
