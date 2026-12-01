@@ -609,3 +609,58 @@ class CancelSubscriptionResponseSchema(BaseModel):
     feedback_id: str
     message: str
 
+
+# ==============================================================================
+# NOTIFICACIONES PUSH FCM Y FAVORITOS SINCRONIZADOS (SNAKE_CASE ESTRICTO)
+# ==============================================================================
+
+
+class FcmTokenRegisterRequestSchema(BaseModel):
+    fcm_token: str = Field(..., min_length=1, max_length=512)
+    notifications_enabled: bool = True
+    platform: str = Field(default="android", max_length=32)
+
+
+class FcmTokenResponseSchema(BaseModel):
+    status: str = "ok"
+    fcm_token: str
+    platform: str
+    notifications_enabled: bool
+    updated_at: str
+
+
+class FcmTokenDeleteRequestSchema(BaseModel):
+    fcm_token: Optional[str] = Field(default=None, max_length=512)
+
+
+class FcmTokenDeleteResponseSchema(BaseModel):
+    deleted: bool
+    message: str
+
+
+class UserFavoriteItemSchema(BaseModel):
+    product_id: str
+    baseline_price: Optional[float] = None
+    last_notified_price: Optional[float] = None
+    updated_at: Optional[str] = None
+
+
+class UserFavoritesResponseSchema(BaseModel):
+    product_ids: List[str] = Field(default_factory=list)
+    favorites: List[UserFavoriteItemSchema] = Field(default_factory=list)
+    count: int = 0
+
+
+class SyncFavoritesRequestSchema(BaseModel):
+    product_ids: List[str] = Field(default_factory=list, max_length=200)
+
+
+class FcmTestResponseSchema(BaseModel):
+    sent: bool
+    fcm_configured: bool
+    targeted_devices: int
+    sent_count: int
+    failed_count: int
+    unregistered_removed: int
+    message: str
+

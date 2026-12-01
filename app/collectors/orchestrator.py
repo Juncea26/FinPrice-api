@@ -1750,6 +1750,7 @@ class CollectorOrchestrator:
         on_cache_invalidate: Optional[Callable[[], None]] = None,
         only_stores: Optional[Sequence[str]] = None,
         discover_missing_stores: bool = False,
+        session_factory: Optional[Callable[[], Any]] = None,
     ) -> Dict[str, Any]:
         """
         Rutina programada ejecutada 4 veces al día (00:59, 06:59, 12:59 y 18:59 America/Lima)
@@ -1759,6 +1760,7 @@ class CollectorOrchestrator:
         2. Si una tienda se quedó SIN STOCK (in_stock == False), la desactiva automáticamente de las ofertas
            de ese producto y recalcula best_price solo entre las tiendas con stock activo.
         3. Hace UPSERT sobre la única fila de hoy en price_history guardando el mínimo intradía.
+        4. Evalúa alertas de bajada de precio de favoritos y envía push FCM HTTP v1 en sesiones cortas.
         """
         logger.info(
             "Iniciando actualización programada de precios "
@@ -1769,6 +1771,7 @@ class CollectorOrchestrator:
             on_cache_invalidate=on_cache_invalidate,
             only_stores=only_stores,
             discover_missing_stores=discover_missing_stores,
+            session_factory=session_factory,
         )
 
         if settings.ENABLE_AUTO_CATEGORY_DISCOVERY:
@@ -1810,6 +1813,20 @@ class CollectorOrchestrator:
                     f"Auto category discovery/promotion falló sin bloquear flujo principal: {exc}"
                 )
 
+        if result.get("status") != "in_progress":
+            try:
+                from app.services.fcm_service import evaluate_and_send_favorite_price_drops
+
+                eff_fcm_factory = session_factory or session_factory_from_session(session)
+                fcm_summary = await evaluate_and_send_favorite_price_drops(
+                    session_factory=eff_fcm_factory,
+                )
+                result["fcm_notifications"] = fcm_summary
+            except Exception as exc:
+                logger.warning(
+                    f"Evaluación/envío de notificaciones push FCM post-corte falló sin bloquear flujo principal: {exc}"
+                )
+
         if on_cache_invalidate:
             on_cache_invalidate()
         try:
@@ -1821,7 +1838,7 @@ class CollectorOrchestrator:
             else:
                 warmed_bytes = await run_with_short_session(
                     lambda read_sess: catalog_service.prewarm_default_products_cache(session=read_sess),
-                    session_factory=ReaderSessionLocal,
+                    session_factory=session_factory or ReaderSessionLocal,
                     max_attempts=2,
                     operation_name="prewarm_default_products_cache",
                 )

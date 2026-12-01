@@ -32,6 +32,12 @@ REGISTER_IP_1H_WINDOW = 60 * 60
 LOGIN_FAIL_IP_EMAIL_15M_LIMIT = 10
 LOGIN_FAIL_IP_EMAIL_15M_WINDOW = 15 * 60
 
+# Límites de pruebas push FCM por usuario e IP
+FCM_TEST_USER_5M_LIMIT = 3
+FCM_TEST_USER_5M_WINDOW = 5 * 60
+FCM_TEST_IP_15M_LIMIT = 10
+FCM_TEST_IP_15M_WINDOW = 15 * 60
+
 
 def _parse_valid_ip(raw: Optional[str]) -> Optional[str]:
     """Valida una IP IPv4/IPv6 (removiendo puerto opcional) y retorna su forma canónica."""
@@ -359,3 +365,14 @@ def record_login_failure(client_ip: str, email: str) -> None:
 def reset_login_failures(client_ip: str, email: str) -> None:
     """Resetea los fallos de login de la combinación IP/correo tras un login exitoso."""
     auth_rate_limiter.reset_key(_login_fail_key(client_ip, email))
+
+
+def enforce_fcm_test_rate_limit(client_ip: str, user_id: str) -> None:
+    """Aplica límite simple para POST /users/me/fcm-test (3/usuario/5m y 10/IP/15m)."""
+    rules = (
+        (f"fcm_test:user_5m:{user_id}", FCM_TEST_USER_5M_LIMIT, FCM_TEST_USER_5M_WINDOW),
+        (f"fcm_test:ip_15m:{client_ip}", FCM_TEST_IP_15M_LIMIT, FCM_TEST_IP_15M_WINDOW),
+    )
+    allowed, retry_after = auth_rate_limiter.check_and_record_many(rules)
+    if not allowed:
+        raise_rate_limit_exceeded(retry_after)

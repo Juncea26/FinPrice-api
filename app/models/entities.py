@@ -10,6 +10,7 @@ Tablas:
 - complaints: Libro de Reclamaciones virtual y registro de quejas/reclamos formal.
 - cancellation_suggestions: Sugerencias y motivos de cancelación de suscripción.
 - users, email_otps, subscriptions, payment_transactions, subscription_feedback: Cuentas, OTPs, suscripciones y feedback.
+- user_devices, user_favorites: Dispositivos FCM y favoritos sincronizados por usuario.
 """
 from datetime import datetime, timezone
 import uuid
@@ -308,6 +309,16 @@ class User(Base):
         cascade="all, delete-orphan",
         lazy="selectin",
     )
+    devices = relationship(
+        "UserDevice",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    favorites = relationship(
+        "UserFavorite",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
 
 class Subscription(Base):
@@ -393,3 +404,57 @@ class EmailOtp(Base):
     __table_args__ = (
         Index("ix_email_otps_email_purpose_created", "email", "purpose", "created_at"),
     )
+
+
+class UserDevice(Base):
+    """Dispositivos registrados por usuario para recibir notificaciones push FCM."""
+
+    __tablename__ = "user_devices"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    fcm_token = Column(String(512), unique=True, nullable=False, index=True)
+    platform = Column(String(32), nullable=False, default="android")
+    notifications_enabled = Column(Boolean, nullable=False, default=True)
+    updated_at = Column(
+        DateTime,
+        nullable=False,
+        default=utc_now_naive,
+        onupdate=utc_now_naive,
+    )
+
+    user = relationship("User", back_populates="devices")
+
+
+class UserFavorite(Base):
+    """Favoritos sincronizados por usuario con precio base para alertas de bajada."""
+
+    __tablename__ = "user_favorites"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    product_id = Column(String(80), nullable=False, index=True)
+    baseline_price = Column(Float, nullable=True)
+    last_notified_price = Column(Float, nullable=True)
+    updated_at = Column(
+        DateTime,
+        nullable=False,
+        default=utc_now_naive,
+        onupdate=utc_now_naive,
+    )
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "product_id", name="uq_user_favorites_user_product"),
+    )
+
+    user = relationship("User", back_populates="favorites")

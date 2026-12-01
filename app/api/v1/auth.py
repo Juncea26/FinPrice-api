@@ -48,6 +48,8 @@ from app.models.entities import (
     Subscription,
     SubscriptionFeedback,
     User,
+    UserDevice,
+    UserFavorite,
     utc_now_naive,
 )
 from app.models.schemas import (
@@ -884,6 +886,12 @@ async def delete_my_account(
     # Limpieza explícita compatible tanto con PostgreSQL ON DELETE CASCADE como SQLite
     await session.execute(
         delete(EmailOtp).where(EmailOtp.email == current_user.email)
+    )
+    await session.execute(
+        delete(UserDevice).where(UserDevice.user_id == user_id)
+    )
+    await session.execute(
+        delete(UserFavorite).where(UserFavorite.user_id == user_id)
     )
     await session.execute(
         delete(PaymentTransaction).where(PaymentTransaction.user_id == user_id)

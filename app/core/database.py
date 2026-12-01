@@ -298,6 +298,39 @@ def _ensure_new_columns(sync_conn) -> None:
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_email_otps_email ON email_otps (email)"))
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_email_otps_email_purpose_created ON email_otps (email, purpose, created_at)"))
 
+    if "user_devices" in existing_tables:
+        dev_cols = {c["name"] for c in inspector.get_columns("user_devices")}
+        if dialect_name == "sqlite":
+            if "platform" not in dev_cols:
+                sync_conn.execute(text("ALTER TABLE user_devices ADD COLUMN platform VARCHAR(32) NOT NULL DEFAULT 'android'"))
+            if "notifications_enabled" not in dev_cols:
+                sync_conn.execute(text("ALTER TABLE user_devices ADD COLUMN notifications_enabled BOOLEAN NOT NULL DEFAULT 1"))
+            if "updated_at" not in dev_cols:
+                sync_conn.execute(text("ALTER TABLE user_devices ADD COLUMN updated_at DATETIME"))
+        else:
+            sync_conn.execute(text("ALTER TABLE user_devices ADD COLUMN IF NOT EXISTS platform VARCHAR(32) NOT NULL DEFAULT 'android'"))
+            sync_conn.execute(text("ALTER TABLE user_devices ADD COLUMN IF NOT EXISTS notifications_enabled BOOLEAN NOT NULL DEFAULT TRUE"))
+            sync_conn.execute(text("ALTER TABLE user_devices ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_devices_user_id ON user_devices (user_id)"))
+        sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_user_devices_fcm_token ON user_devices (fcm_token)"))
+
+    if "user_favorites" in existing_tables:
+        fav_cols = {c["name"] for c in inspector.get_columns("user_favorites")}
+        if dialect_name == "sqlite":
+            if "baseline_price" not in fav_cols:
+                sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN baseline_price FLOAT"))
+            if "last_notified_price" not in fav_cols:
+                sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN last_notified_price FLOAT"))
+            if "updated_at" not in fav_cols:
+                sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN updated_at DATETIME"))
+        else:
+            sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS baseline_price FLOAT"))
+            sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS last_notified_price FLOAT"))
+            sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_favorites_user_id ON user_favorites (user_id)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_favorites_product_id ON user_favorites (product_id)"))
+        sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_user_favorites_user_product ON user_favorites (user_id, product_id)"))
+
 
 async def _configure_postgres_readonly_role() -> None:
     """

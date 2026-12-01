@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     BREVO_SENDER_NAME: str = "FinPrice"
     OTP_EXPIRE_MINUTES: int = 10
 
+    # Notificaciones Push (Firebase Cloud Messaging HTTP v1 API)
+    FIREBASE_SERVICE_ACCOUNT_JSON: str = ""
+
     # Base de datos asíncrona real (lee de variable de entorno o .env, fallback a SQLite local)
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./finprice.db")
     WRITER_DATABASE_URL: str = os.getenv("WRITER_DATABASE_URL", "")
@@ -84,6 +87,13 @@ class Settings(BaseSettings):
             return "FinPrice"
         cleaned = str(v).strip()
         return cleaned if cleaned else "FinPrice"
+
+    @field_validator("FIREBASE_SERVICE_ACCOUNT_JSON", mode="before")
+    @classmethod
+    def parse_firebase_service_account_json(cls, v: Optional[str]) -> str:
+        if v is None:
+            return ""
+        return str(v).strip()
 
     @field_validator("OTP_EXPIRE_MINUTES", mode="before")
     @classmethod
