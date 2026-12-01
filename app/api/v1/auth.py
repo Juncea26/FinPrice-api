@@ -7,7 +7,7 @@ import json
 import uuid
 from typing import List, Optional, Tuple
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
@@ -29,6 +29,18 @@ from app.core.config import settings
 from app.core.database import get_write_db
 from app.core.email_service import is_brevo_configured, send_otp_email
 from app.core.logging import get_logger
+from app.core.rate_limiter import (
+    check_login_rate_limit,
+    check_otp_send_rate_limit,
+    enforce_otp_verify_rate_limit,
+    enforce_register_rate_limit,
+    extract_client_ip,
+    record_login_failure,
+    record_otp_send,
+    record_otp_verify_failure,
+    reset_login_failures,
+    reset_otp_verify_failures,
+)
 from app.core.security import CONTROL_CHAR_REGEX, HTML_TAG_REGEX
 from app.models.entities import (
     EmailOtp,
@@ -175,6 +187,8 @@ async def _verify_user_otp(
 
     if not verify_otp_code(code, otp.code_hash):
         otp.attempts = (otp.attempts or 0) + 1
+        if otp.attempts >= _OTP_MAX_ATTEMPTS:
+            otp.used_at = now
         await session.commit()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -182,6 +196,32 @@ async def _verify_user_otp(
         )
 
     return user, otp
+
+
+async def _verify_user_otp_with_rate_limit(
+    session: AsyncSession,
+    *,
+    client_ip: str,
+    email: str,
+    code: str,
+    purpose: str,
+    now: datetime,
+    load_subscription: bool = False,
+) -> Tuple[User, EmailOtp]:
+    enforce_otp_verify_rate_limit(client_ip, email)
+    try:
+        return await _verify_user_otp(
+            session,
+            email=email,
+            code=code,
+            purpose=purpose,
+            now=now,
+            load_subscription=load_subscription,
+        )
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_400_BAD_REQUEST:
+            record_otp_verify_failure(email)
+        raise
 
 
 def _clean_plain_text(value: str, max_length: int) -> str:
@@ -320,9 +360,12 @@ def _ensure_free_subscription(
     summary="Registrar nueva cuenta con correo y contraseña",
 )
 async def register_user(
+    request: Request,
     payload: RegisterRequestSchema,
     session: AsyncSession = Depends(get_write_db),
 ):
+    enforce_register_rate_limit(extract_client_ip(request))
+
     clean_full_name = _clean_plain_text(payload.full_name, max_length=150)
     if not clean_full_name or len(clean_full_name) < 2:
         raise HTTPException(
@@ -441,12 +484,15 @@ async def register_user(
     summary="Verificar correo electrónico con código OTP de 6 dígitos",
 )
 async def verify_email_otp(
+    request: Request,
     payload: VerifyEmailRequestSchema,
     session: AsyncSession = Depends(get_write_db),
 ):
+    client_ip = extract_client_ip(request)
     now = utc_now_naive()
-    user, otp = await _verify_user_otp(
+    user, otp = await _verify_user_otp_with_rate_limit(
         session,
+        client_ip=client_ip,
         email=payload.email,
         code=payload.code,
         purpose=_OTP_PURPOSE_VERIFY_EMAIL,
@@ -457,6 +503,7 @@ async def verify_email_otp(
     user.email_verified = True
     user.updated_at = now
     await session.commit()
+    reset_otp_verify_failures(payload.email)
 
     token = create_access_token(user_id=user.id, email=user.email)
     return AuthTokenResponseSchema(
@@ -472,19 +519,25 @@ async def verify_email_otp(
     summary="Reenviar código OTP de verificación de correo (cooldown 60s)",
 )
 async def resend_verification_otp(
+    request: Request,
     payload: ResendVerificationRequestSchema,
     session: AsyncSession = Depends(get_write_db),
 ):
+    client_ip = extract_client_ip(request)
+    check_otp_send_rate_limit(client_ip, payload.email)
+
     user = (
         await session.execute(select(User).where(User.email == payload.email))
     ).scalar_one_or_none()
 
     if user is None or not user.is_active:
+        record_otp_send(client_ip, payload.email)
         return MessageResponseSchema(
             message="Si la cuenta existe y está pendiente de verificación, enviamos un nuevo código."
         )
 
     if user.email_verified:
+        record_otp_send(client_ip, payload.email)
         return MessageResponseSchema(
             message="Tu correo electrónico ya está verificado. Puedes iniciar sesión."
         )
@@ -513,6 +566,7 @@ async def resend_verification_otp(
         purpose=_OTP_PURPOSE_VERIFY_EMAIL,
         full_name=user.full_name,
     )
+    record_otp_send(client_ip, user.email)
     return MessageResponseSchema(
         message="Te enviamos un nuevo código de 6 dígitos a tu correo."
     )
@@ -524,9 +578,13 @@ async def resend_verification_otp(
     summary="Iniciar sesión con correo y contraseña",
 )
 async def login_user(
+    request: Request,
     payload: LoginRequestSchema,
     session: AsyncSession = Depends(get_write_db),
 ):
+    client_ip = extract_client_ip(request)
+    check_login_rate_limit(client_ip, payload.email)
+
     res = await session.execute(
         select(User)
         .options(selectinload(User.subscription))
@@ -534,6 +592,7 @@ async def login_user(
     )
     user = res.scalar_one_or_none()
     if user is None or not verify_password(payload.password, user.password_hash):
+        record_login_failure(client_ip, payload.email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Credenciales inválidas: correo o contraseña incorrectos.",
@@ -554,6 +613,7 @@ async def login_user(
             },
         )
 
+    reset_login_failures(client_ip, payload.email)
     token = create_access_token(user_id=user.id, email=user.email)
     return AuthTokenResponseSchema(
         access_token=token,
@@ -568,9 +628,13 @@ async def login_user(
     summary="Solicitar código OTP de 6 dígitos para recuperar contraseña",
 )
 async def forgot_password(
+    request: Request,
     payload: ForgotPasswordRequestSchema,
     session: AsyncSession = Depends(get_write_db),
 ):
+    client_ip = extract_client_ip(request)
+    check_otp_send_rate_limit(client_ip, payload.email)
+
     user = (
         await session.execute(select(User).where(User.email == payload.email))
     ).scalar_one_or_none()
@@ -591,9 +655,13 @@ async def forgot_password(
                 purpose=_OTP_PURPOSE_RESET_PASSWORD,
                 full_name=user.full_name,
             )
-            if not sent:
+            if sent:
+                record_otp_send(client_ip, user.email)
+            else:
                 await session.delete(otp)
                 await session.commit()
+    else:
+        record_otp_send(client_ip, payload.email)
 
     return MessageResponseSchema(message=_FORGOT_PASSWORD_GENERIC_MESSAGE)
 
@@ -604,6 +672,7 @@ async def forgot_password(
     summary="Restablecer contraseña validando código OTP de 6 dígitos",
 )
 async def reset_password(
+    request: Request,
     payload: ResetPasswordRequestSchema,
     session: AsyncSession = Depends(get_write_db),
 ):
@@ -613,9 +682,11 @@ async def reset_password(
             detail="La nueva contraseña debe tener al menos 8 caracteres.",
         )
 
+    client_ip = extract_client_ip(request)
     now = utc_now_naive()
-    user, otp = await _verify_user_otp(
+    user, otp = await _verify_user_otp_with_rate_limit(
         session,
+        client_ip=client_ip,
         email=payload.email,
         code=payload.code,
         purpose=_OTP_PURPOSE_RESET_PASSWORD,
@@ -638,6 +709,7 @@ async def reset_password(
         .values(used_at=now)
     )
     await session.commit()
+    reset_otp_verify_failures(payload.email)
 
     return MessageResponseSchema(
         message="Tu contraseña ha sido restablecida correctamente. Ya puedes iniciar sesión."

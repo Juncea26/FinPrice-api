@@ -13,7 +13,9 @@ Pruebas integrales (sobre SQLite temporal aislado) para:
 6. Priorización opcional `GET /api/v1/products?preferred_categories=Televisores` (y múltiples
    categorías, paginación y caché en RAM sin romper comportamiento por defecto).
 """
+import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 import uuid
 from unittest.mock import patch
 
@@ -33,6 +35,13 @@ from app.core.auth import (
 from app.core.config import settings
 from app.core.database import Base, _ensure_new_columns, get_read_db, get_write_db
 from app.core.email_service import BREVO_SMTP_EMAIL_URL, send_otp_email
+from app.core.rate_limiter import (
+    SlidingWindowRateLimiter,
+    auth_rate_limiter,
+    extract_client_ip,
+    format_rate_limit_message,
+    reset_rate_limits,
+)
 from app.core.security import rate_limiter
 from app.models.entities import (
     EmailOtp,
@@ -84,6 +93,7 @@ async def auth_test_env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", None)
     monkeypatch.setattr(settings, "OTP_EXPIRE_MINUTES", 10)
     rate_limiter.reset()
+    reset_rate_limits()
     catalog_service.invalidate_cache()
 
     app.dependency_overrides[get_write_db] = _override_write_db
@@ -98,6 +108,7 @@ async def auth_test_env(tmp_path, monkeypatch):
         app.dependency_overrides.pop(get_write_db, None)
         app.dependency_overrides.pop(get_read_db, None)
         rate_limiter.reset()
+        reset_rate_limits()
         catalog_service.invalidate_cache()
         await test_engine.dispose()
 
@@ -990,6 +1001,18 @@ async def test_register_email_otp_verification_flow_with_brevo(auth_test_env, mo
             )
             assert r_try.status_code == 400
 
+        async with SessionMaker() as s:
+            invalidated_otp = (
+                await s.execute(
+                    select(EmailOtp)
+                    .where(EmailOtp.email == "limite@finprice.pe")
+                    .order_by(EmailOtp.created_at.desc())
+                )
+            ).scalars().first()
+            assert invalidated_otp is not None
+            assert invalidated_otp.attempts == 5
+            assert invalidated_otp.used_at is not None
+
         r_locked = await client.post(
             "/api/v1/auth/verify-email",
             json={"email": "limite@finprice.pe", "code": limit_code},
@@ -1273,3 +1296,396 @@ async def test_otp_failure_rollback_unverified_reset_and_account_cleanup(auth_te
                 await s.execute(select(EmailOtp).where(EmailOtp.email == "elena@finprice.pe"))
             ).scalars().all()
             assert len(remaining_otps) == 0
+
+
+def _assert_429_rate_limit(resp: httpx.Response) -> int:
+    assert resp.status_code == 429
+    assert "Retry-After" in resp.headers
+    retry_after = int(resp.headers["Retry-After"])
+    assert retry_after >= 1
+    detail = resp.json()["detail"]
+    assert detail.startswith("Demasiados intentos. Espera ")
+    assert detail.endswith("antes de volver a intentarlo.")
+    assert (" minuto " in detail) or (" minutos " in detail)
+    return retry_after
+
+
+@pytest.mark.asyncio
+async def test_rate_limiter_extract_client_ip_and_sliding_window_behavior():
+    # 1. Extracción de IP real desde X-Forwarded-For / X-Real-IP / client.host
+    req_xff = SimpleNamespace(
+        headers={"X-Forwarded-For": "203.0.113.45, 10.0.0.1, 172.16.0.2"},
+        client=SimpleNamespace(host="127.0.0.1"),
+    )
+    assert extract_client_ip(req_xff) == "203.0.113.45"
+
+    req_xff_dirty = SimpleNamespace(
+        headers={"X-Forwarded-For": "unknown, invalid-ip, 198.51.100.12:443, 10.0.0.1"},
+        client=SimpleNamespace(host="127.0.0.1"),
+    )
+    assert extract_client_ip(req_xff_dirty) == "198.51.100.12"
+
+    req_ipv6 = SimpleNamespace(
+        headers={"X-Forwarded-For": "[2001:db8::1]:8443, 10.0.0.1"},
+        client=SimpleNamespace(host="127.0.0.1"),
+    )
+    assert extract_client_ip(req_ipv6) == "2001:db8::1"
+
+    req_real_ip = SimpleNamespace(
+        headers={"X-Real-IP": "192.0.2.88"},
+        client=SimpleNamespace(host="127.0.0.1"),
+    )
+    assert extract_client_ip(req_real_ip) == "192.0.2.88"
+
+    req_client = SimpleNamespace(headers={}, client=SimpleNamespace(host="198.51.100.7"))
+    assert extract_client_ip(req_client) == "198.51.100.7"
+
+    req_none = SimpleNamespace(headers={}, client=None)
+    assert extract_client_ip(req_none) == "127.0.0.1"
+
+    # 2. Mensajes en español y expiración por ventana deslizante
+    assert format_rate_limit_message(45) == "Demasiados intentos. Espera 1 minuto antes de volver a intentarlo."
+    assert format_rate_limit_message(61) == "Demasiados intentos. Espera 2 minutos antes de volver a intentarlo."
+
+    clock_t = [1000.0]
+    limiter = SlidingWindowRateLimiter(clock=lambda: clock_t[0])
+    assert limiter.check_and_record_many((("k1", 2, 60),))[0] is True
+    clock_t[0] = 1010.0
+    assert limiter.check_and_record_many((("k1", 2, 60),))[0] is True
+    allowed, retry_after = limiter.check_and_record_many((("k1", 2, 60),))
+    assert allowed is False
+    assert retry_after == 50
+
+    clock_t[0] = 1060.1
+    assert limiter.check_and_record_many((("k1", 2, 60),))[0] is True
+
+    # 3. Seguridad concurrente asyncio + reset_rate_limits()
+    async def _hit_once():
+        return auth_rate_limiter.check_and_record_many((("concurrent_k", 10, 60),))[0]
+
+    reset_rate_limits()
+    results = await asyncio.gather(*[_hit_once() for _ in range(20)])
+    assert results.count(True) == 10
+    assert results.count(False) == 10
+    reset_rate_limits()
+    assert auth_rate_limiter.check("concurrent_k", limit=10, window_seconds=60)[0] is True
+    reset_rate_limits()
+
+
+@pytest.mark.asyncio
+async def test_otp_send_rate_limits_by_email_and_ip(auth_test_env, monkeypatch):
+    client, SessionMaker, _ = auth_test_env
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "xkeysib-test-key")
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", "no-reply@finprice.pe")
+    monkeypatch.setattr(settings, "OTP_EXPIRE_MINUTES", 10)
+
+    clock_t = [10_000.0]
+    monkeypatch.setattr(auth_rate_limiter, "_clock", lambda: clock_t[0])
+
+    sent_emails = []
+
+    async def fake_send_otp(to_email: str, code: str, purpose: str, full_name=None) -> bool:
+        sent_emails.append({"to_email": to_email, "code": code, "purpose": purpose})
+        return True
+
+    async def _backdate_user_otps(email: str, seconds: int = 65) -> None:
+        async with SessionMaker() as s:
+            rows = (
+                await s.execute(select(EmailOtp).where(EmailOtp.email == email))
+            ).scalars().all()
+            back = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=seconds)
+            for row in rows:
+                row.created_at = back
+            await s.commit()
+
+    with patch("app.api.v1.auth.send_otp_email", side_effect=fake_send_otp):
+        headers_ip_a = {"X-Forwarded-For": "203.0.113.10, 10.0.0.1"}
+        reg = await client.post(
+            "/api/v1/auth/register",
+            headers=headers_ip_a,
+            json={
+                "full_name": "Usuario Rate",
+                "email": "rl-otp@finprice.pe",
+                "password": "Password123!",
+            },
+        )
+        assert reg.status_code == 201
+        await _backdate_user_otps("rl-otp@finprice.pe")
+
+        # 3 envíos permitidos por correo cada 15 min (mezclando resend-verification y forgot-password)
+        r1 = await client.post(
+            "/api/v1/auth/resend-verification",
+            headers=headers_ip_a,
+            json={"email": "rl-otp@finprice.pe"},
+        )
+        assert r1.status_code == 200
+
+        r2 = await client.post(
+            "/api/v1/auth/forgot-password",
+            headers=headers_ip_a,
+            json={"email": "RL-OTP@FINPRICE.PE"},
+        )
+        assert r2.status_code == 200
+
+        await _backdate_user_otps("rl-otp@finprice.pe")
+        r3 = await client.post(
+            "/api/v1/auth/resend-verification",
+            headers=headers_ip_a,
+            json={"email": "rl-otp@finprice.pe"},
+        )
+        assert r3.status_code == 200
+
+        # 4to envío por correo en < 15 min -> 429 (incluso desde otra IP)
+        await _backdate_user_otps("rl-otp@finprice.pe")
+        r4_blocked = await client.post(
+            "/api/v1/auth/forgot-password",
+            headers={"X-Forwarded-For": "203.0.113.11"},
+            json={"email": "rl-otp@finprice.pe"},
+        )
+        _assert_429_rate_limit(r4_blocked)
+
+        # Avanzar 16 min (expira ventana 15m, sigue dentro de 1h): permite envíos #4 y #5
+        clock_t[0] += 16 * 60
+        await _backdate_user_otps("rl-otp@finprice.pe")
+        r4_ok = await client.post(
+            "/api/v1/auth/resend-verification",
+            headers=headers_ip_a,
+            json={"email": "rl-otp@finprice.pe"},
+        )
+        assert r4_ok.status_code == 200
+
+        await _backdate_user_otps("rl-otp@finprice.pe")
+        r5_ok = await client.post(
+            "/api/v1/auth/forgot-password",
+            headers=headers_ip_a,
+            json={"email": "rl-otp@finprice.pe"},
+        )
+        assert r5_ok.status_code == 200
+
+        # 6to envío en la misma hora -> 429 (máximo 5 por correo cada hora)
+        await _backdate_user_otps("rl-otp@finprice.pe")
+        r6_blocked = await client.post(
+            "/api/v1/auth/resend-verification",
+            headers={"X-Forwarded-For": "203.0.113.12"},
+            json={"email": "rl-otp@finprice.pe"},
+        )
+        _assert_429_rate_limit(r6_blocked)
+
+        # Límite de 10 envíos por IP cada hora (rotando correos distintos)
+        headers_ip_flood = {"X-Forwarded-For": "203.0.113.77, 10.0.0.5"}
+        for idx in range(10):
+            r_ip = await client.post(
+                "/api/v1/auth/forgot-password",
+                headers=headers_ip_flood,
+                json={"email": f"ipflood{idx}@finprice.pe"},
+            )
+            assert r_ip.status_code == 200
+
+        r_ip_blocked = await client.post(
+            "/api/v1/auth/forgot-password",
+            headers=headers_ip_flood,
+            json={"email": "ipflood10@finprice.pe"},
+        )
+        _assert_429_rate_limit(r_ip_blocked)
+
+        # Otra IP distinta no queda bloqueada
+        r_other_ip = await client.post(
+            "/api/v1/auth/forgot-password",
+            headers={"X-Forwarded-For": "203.0.113.78"},
+            json={"email": "ipflood10@finprice.pe"},
+        )
+        assert r_other_ip.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_otp_verify_rate_limits_by_email_ip_and_5th_fail_invalidation(auth_test_env, monkeypatch):
+    client, SessionMaker, _ = auth_test_env
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "xkeysib-test-key")
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", "no-reply@finprice.pe")
+    monkeypatch.setattr(settings, "OTP_EXPIRE_MINUTES", 10)
+
+    sent_emails = []
+
+    async def fake_send_otp(to_email: str, code: str, purpose: str, full_name=None) -> bool:
+        sent_emails.append({"to_email": to_email, "code": code, "purpose": purpose})
+        return True
+
+    with patch("app.api.v1.auth.send_otp_email", side_effect=fake_send_otp):
+        reg = await client.post(
+            "/api/v1/auth/register",
+            headers={"X-Forwarded-For": "198.51.100.10"},
+            json={
+                "full_name": "Usuario Verify RL",
+                "email": "verify-rl@finprice.pe",
+                "password": "Password123!",
+            },
+        )
+        assert reg.status_code == 201
+        code1 = sent_emails[-1]["code"]
+        wrong1 = "000000" if code1 != "000000" else "999999"
+
+        # 5 fallos invalidan el código 1 explícitamente (used_at != None)
+        for _ in range(5):
+            r_fail = await client.post(
+                "/api/v1/auth/verify-email",
+                headers={"X-Forwarded-For": "198.51.100.10"},
+                json={"email": "verify-rl@finprice.pe", "code": wrong1},
+            )
+            assert r_fail.status_code == 400
+
+        async with SessionMaker() as s:
+            otp1 = (
+                await s.execute(
+                    select(EmailOtp).where(EmailOtp.email == "verify-rl@finprice.pe")
+                )
+            ).scalar_one()
+            assert otp1.attempts == 5
+            assert otp1.used_at is not None
+            otp1.created_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=65)
+            await s.commit()
+
+        # Reenviar código 2 y fallar 3 veces más (total 8 fallos por correo en 15 min)
+        r_resend = await client.post(
+            "/api/v1/auth/resend-verification",
+            headers={"X-Forwarded-For": "198.51.100.11"},
+            json={"email": "verify-rl@finprice.pe"},
+        )
+        assert r_resend.status_code == 200
+        code2 = sent_emails[-1]["code"]
+        wrong2 = "111111" if code2 != "111111" else "888888"
+
+        for _ in range(3):
+            r_fail2 = await client.post(
+                "/api/v1/auth/verify-email",
+                headers={"X-Forwarded-For": "198.51.100.11"},
+                json={"email": "verify-rl@finprice.pe", "code": wrong2},
+            )
+            assert r_fail2.status_code == 400
+
+        # 9no intento por correo en 15m -> 429 incluso con IP nueva y el código 2 correcto
+        r_email_blocked = await client.post(
+            "/api/v1/auth/verify-email",
+            headers={"X-Forwarded-For": "198.51.100.12"},
+            json={"email": "VERIFY-RL@FINPRICE.PE", "code": code2},
+        )
+        _assert_429_rate_limit(r_email_blocked)
+
+        # Límite de 15 intentos por IP cada 15m rotando correos distintos
+        ip_rot = {"X-Forwarded-For": "198.51.100.99, 10.0.0.2"}
+        for idx in range(15):
+            endpoint = "/api/v1/auth/verify-email" if idx % 2 == 0 else "/api/v1/auth/reset-password"
+            body = {"email": f"rot{idx}@finprice.pe", "code": "123456"}
+            if endpoint.endswith("reset-password"):
+                body["new_password"] = "NuevaClave123!"
+            r_rot = await client.post(endpoint, headers=ip_rot, json=body)
+            assert r_rot.status_code == 400
+
+        r_ip_blocked = await client.post(
+            "/api/v1/auth/reset-password",
+            headers=ip_rot,
+            json={
+                "email": "rot15@finprice.pe",
+                "code": "123456",
+                "new_password": "NuevaClave123!",
+            },
+        )
+        _assert_429_rate_limit(r_ip_blocked)
+
+
+@pytest.mark.asyncio
+async def test_register_and_login_rate_limits(auth_test_env):
+    client, _, _ = auth_test_env
+
+    ip_reg = {"X-Forwarded-For": "198.51.100.50, 10.0.0.1"}
+    for idx in range(5):
+        r_reg = await client.post(
+            "/api/v1/auth/register",
+            headers=ip_reg,
+            json={
+                "full_name": f"Usuario Reg {idx}",
+                "email": f"reguser{idx}@finprice.pe",
+                "password": "Password123!",
+            },
+        )
+        assert r_reg.status_code == 201
+
+    # 6to registro desde la misma IP en la misma hora -> 429
+    r_reg_blocked = await client.post(
+        "/api/v1/auth/register",
+        headers=ip_reg,
+        json={
+            "full_name": "Usuario Excedido",
+            "email": "reguser5@finprice.pe",
+            "password": "Password123!",
+        },
+    )
+    _assert_429_rate_limit(r_reg_blocked)
+
+    # Registro desde otra IP sigue funcionando
+    r_reg_other_ip = await client.post(
+        "/api/v1/auth/register",
+        headers={"X-Forwarded-For": "198.51.100.51"},
+        json={
+            "full_name": "Usuario Otra IP",
+            "email": "reguser5@finprice.pe",
+            "password": "Password123!",
+        },
+    )
+    assert r_reg_other_ip.status_code == 201
+
+    # Logins exitosos no son penalizados y resetean fallos previos
+    ip_login = {"X-Forwarded-For": "198.51.100.60"}
+    for _ in range(5):
+        r_ok = await client.post(
+            "/api/v1/auth/login",
+            headers=ip_login,
+            json={"email": "reguser0@finprice.pe", "password": "Password123!"},
+        )
+        assert r_ok.status_code == 200
+
+    for _ in range(4):
+        r_fail = await client.post(
+            "/api/v1/auth/login",
+            headers=ip_login,
+            json={"email": "reguser0@finprice.pe", "password": "WrongPassword!"},
+        )
+        assert r_fail.status_code == 401
+
+    r_reset_ok = await client.post(
+        "/api/v1/auth/login",
+        headers=ip_login,
+        json={"email": "reguser0@finprice.pe", "password": "Password123!"},
+    )
+    assert r_reset_ok.status_code == 200
+
+    # 10 intentos fallidos por combinación IP/correo cada 15m -> 11vo bloqueado con 429
+    for idx in range(10):
+        target_email = "REGUSER0@FINPRICE.PE" if idx % 2 == 0 else "reguser0@finprice.pe"
+        r_bad = await client.post(
+            "/api/v1/auth/login",
+            headers=ip_login,
+            json={"email": target_email, "password": "WrongPassword!"},
+        )
+        assert r_bad.status_code == 401
+
+    r_login_blocked = await client.post(
+        "/api/v1/auth/login",
+        headers=ip_login,
+        json={"email": "reguser0@finprice.pe", "password": "Password123!"},
+    )
+    _assert_429_rate_limit(r_login_blocked)
+
+    # Mismo correo desde otra IP y otro correo desde la misma IP siguen permitidos
+    r_diff_ip = await client.post(
+        "/api/v1/auth/login",
+        headers={"X-Forwarded-For": "198.51.100.61"},
+        json={"email": "reguser0@finprice.pe", "password": "Password123!"},
+    )
+    assert r_diff_ip.status_code == 200
+
+    r_diff_email = await client.post(
+        "/api/v1/auth/login",
+        headers=ip_login,
+        json={"email": "reguser1@finprice.pe", "password": "Password123!"},
+    )
+    assert r_diff_email.status_code == 200
