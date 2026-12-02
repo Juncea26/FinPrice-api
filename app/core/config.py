@@ -58,9 +58,12 @@ class Settings(BaseSettings):
     READER_DATABASE_URL: str = os.getenv("READER_DATABASE_URL", "")
     CACHE_TTL_SECONDS: int = 60
 
-    # Rate Limiting (50 peticiones por minuto por IP)
-    RATE_LIMIT_READ_PER_MINUTE: int = 50
+    # Rate Limiting (lectura de catálogo en caché RAM, lecturas generales, endpoints sensibles y escrituras)
+    RATE_LIMIT_READ_PER_MINUTE: int = 240
+    RATE_LIMIT_GENERAL_READ_PER_MINUTE: int = 120
+    RATE_LIMIT_SENSITIVE_PER_MINUTE: int = 30
     RATE_LIMIT_WRITE_PER_MINUTE: int = 5
+    WAF_DYNAMIC_BAN_TTL_SECONDS: int = 300  # 5 minutos para bloqueos dinámicos temporales
 
     # Parámetros del motor de recolección en vivo (Optimizado para 512 MB RAM)
     ENABLE_INTERNAL_SCHEDULER: bool = True

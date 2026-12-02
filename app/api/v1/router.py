@@ -31,6 +31,8 @@ from app.core.database import (
 from app.core.security import (
     IP_BLACKLIST,
     MAX_REQUESTS_PER_MINUTE_PER_IP,
+    MAX_VIOLATIONS_BEFORE_BLACKLIST,
+    STATIC_IP_BLACKLIST,
     create_api_access_token,
     sanitize_input_text,
 )
@@ -145,8 +147,8 @@ async def issue_client_token(
 async def get_security_architecture():
     """
     Documenta y expone en vivo la configuración activa de ciberseguridad y rendimiento:
-    1. Rate Limiting por IP (50 peticiones/minuto por IP, ventana deslizante 60s).
-    2. WAF + IP Blacklist + Anti-SQLi/XSS en memoria antes de tocar PostgreSQL.
+    1. Rate Limiting diferenciado por IP (240 req/min catálogo en RAM, 120 req/min general, 30 req/min rutas sensibles).
+    2. WAF + IP Blacklist con TTL temporal (5 min) + Anti-SQLi/XSS/Path-Traversal en memoria antes de tocar PostgreSQL.
     3. Autenticación por Token HMAC-SHA256 en la capa API.
     4. Separación de Base de Datos (Writer para Scraper vs Read-Only para App) + Pool 10 conexiones.
     5. Programador de 4 actualizaciones diarias (00:59, 06:59, 12:59, 18:59 America/Lima).
@@ -154,7 +156,11 @@ async def get_security_architecture():
     return {
         "rate_limiting": {
             "enabled": True,
-            "max_requests_per_minute_per_ip": MAX_REQUESTS_PER_MINUTE_PER_IP,
+            "max_requests_per_minute_per_ip": settings.RATE_LIMIT_READ_PER_MINUTE,
+            "catalog_read_requests_per_minute_per_ip": settings.RATE_LIMIT_READ_PER_MINUTE,
+            "general_read_requests_per_minute_per_ip": settings.RATE_LIMIT_GENERAL_READ_PER_MINUTE,
+            "sensitive_requests_per_minute_per_ip": settings.RATE_LIMIT_SENSITIVE_PER_MINUTE,
+            "write_requests_per_minute_per_ip": settings.RATE_LIMIT_WRITE_PER_MINUTE,
             "window_seconds": 60,
             "exceeded_status_code": 429,
             "retry_after_seconds": 60,
@@ -162,9 +168,14 @@ async def get_security_architecture():
         "waf_and_blacklist": {
             "enabled": True,
             "blacklisted_ips_count": len(IP_BLACKLIST),
+            "static_blacklisted_ips_count": len(STATIC_IP_BLACKLIST),
+            "dynamic_blacklisted_ips_count": IP_BLACKLIST.dynamic_count(),
+            "dynamic_ban_ttl_seconds": settings.WAF_DYNAMIC_BAN_TTL_SECONDS,
             "sample_blacklisted_ips": sorted(list(IP_BLACKLIST))[:10],
             "auto_ban_on_sqli_or_xss": True,
-            "auto_ban_after_consecutive_rate_limit_violations": 5,
+            "auto_ban_on_path_traversal": True,
+            "auto_ban_on_catalog_read_rate_limit": False,
+            "auto_ban_after_consecutive_rate_limit_violations": MAX_VIOLATIONS_BEFORE_BLACKLIST,
             "blocked_status_code": 403,
         },
         "token_authentication": {

@@ -2371,35 +2371,42 @@ def test_galaxy_tab_a11_groups_all_6_official_stores(client: TestClient):
 def test_rate_limiting_50_requests_per_minute_and_waf_blacklist(client: TestClient):
     """
     Verifica:
-    1. Límite de 50 peticiones por minuto por IP: las primeras 50 devuelven 200 OK y la #51 devuelve HTTP 429
-       con header Retry-After: 60.
-    2. IP en IP_BLACKLIST recibe HTTP 403 Forbidden inmediato.
-    3. Inyección SQL (' OR 1=1) en query string recibe HTTP 403 Forbidden y banea la IP automáticamente.
+    1. Límite realista en caché RAM (240 req/min por IP): las primeras 240 devuelven 200 OK y las siguientes
+       devuelven HTTP 429 con header Retry-After (1..60) SIN agregar la IP a IP_BLACKLIST ni devolver 403.
+    2. IP en IP_BLACKLIST estática recibe HTTP 403 Forbidden inmediato.
+    3. Inyección SQL (' OR 1=1) en query string recibe HTTP 403 Forbidden y banea la IP temporalmente (TTL 5 min).
     """
-    from app.core.security import IP_BLACKLIST, rate_limiter
+    from app.core.security import IP_BLACKLIST, MAX_VIOLATIONS_BEFORE_BLACKLIST, rate_limiter
 
     rate_limiter.reset()
     test_ip = "200.48.225.88"
     headers = {"X-Forwarded-For": test_ip}
+    limit = settings.RATE_LIMIT_READ_PER_MINUTE
+    assert limit == 240
 
-    for i in range(50):
+    for i in range(limit):
         r = client.get("/api/v1/stores", headers=headers)
         assert r.status_code == 200, f"Fallo en petición #{i + 1}"
 
-    r_51 = client.get("/api/v1/stores", headers=headers)
-    assert r_51.status_code == 429
-    assert r_51.headers.get("Retry-After") == "60"
-    assert "50" in r_51.json()["detail"]
+    # Incluso superando MAX_VIOLATIONS_BEFORE_BLACKLIST (5), la lectura GET solo retorna 429 y nunca banea
+    for extra in range(MAX_VIOLATIONS_BEFORE_BLACKLIST + 1):
+        r_over = client.get("/api/v1/stores", headers=headers)
+        assert r_over.status_code == 429, f"Esperado 429 en exceso #{extra + 1}, recibido {r_over.status_code}"
+        retry_after = int(r_over.headers.get("Retry-After", "0"))
+        assert 1 <= retry_after <= 60
+        assert str(limit) in r_over.json()["detail"]
+        assert test_ip not in IP_BLACKLIST
 
     # IP en lista negra predefinida
     r_blacklisted = client.get("/api/v1/products", headers={"X-Forwarded-For": "185.220.101.1"})
     assert r_blacklisted.status_code == 403
 
-    # Inyección SQL bloqueada por WAF antes de tocar PostgreSQL
+    # Inyección SQL bloqueada por WAF antes de tocar PostgreSQL (ban dinámico temporal)
     sqli_ip = "190.119.44.77"
     r_sqli = client.get("/api/v1/products?search=' OR 1=1 --", headers={"X-Forwarded-For": sqli_ip})
     assert r_sqli.status_code == 403
     assert sqli_ip in IP_BLACKLIST
+    assert IP_BLACKLIST.is_dynamically_banned(sqli_ip)
 
     rate_limiter.reset()
 
@@ -2434,7 +2441,9 @@ def test_token_authentication_and_security_architecture_endpoint(client: TestCli
     arch_res = client.get("/api/v1/security/architecture")
     assert arch_res.status_code == 200
     arch = arch_res.json()
-    assert arch["rate_limiting"]["max_requests_per_minute_per_ip"] == 50
+    assert arch["rate_limiting"]["max_requests_per_minute_per_ip"] == 240
+    assert arch["waf_and_blacklist"]["dynamic_ban_ttl_seconds"] == 300
+    assert arch["waf_and_blacklist"]["auto_ban_on_catalog_read_rate_limit"] is False
     assert arch["database_separation_and_pool"]["pool_size"] == 5
     assert arch["database_separation_and_pool"]["max_overflow"] == 5
     assert arch["database_separation_and_pool"]["max_total_connections"] == 10

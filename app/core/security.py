@@ -1,7 +1,7 @@
 """
 Módulo de seguridad:
-1. Rate Limiting por IP (50 peticiones/minuto por IP con ventana deslizante de 60s)
-2. WAF + Lista Negra de IPs Maliciosas (IP_BLACKLIST) con autobloqueo dinámico y Anti-SQLi/XSS
+1. Rate Limiting diferenciado por IP con ventana deslizante de 60s (240 req/min en lectura de catálogo en RAM, 120 req/min lectura general, 30 req/min endpoints sensibles)
+2. WAF + Lista Negra de IPs Maliciosas (IP_BLACKLIST) con bloqueo dinámico temporal (TTL 5 min) ante ataques reales (SQLi/XSS/path traversal/scanners/abuso repetido auth-pagos)
 3. Autenticación por Token firmada con HMAC-SHA256 (Bearer / X-FinPrice-Token) para la App Android
 4. Validación administrativa X-API-Key con secrets.compare_digest
 5. Prevención de SSRF (allowlist retail) y sanitización de entradas
@@ -12,11 +12,13 @@ import hmac
 import html
 import ipaddress
 import json
+import math
 import re
 import secrets
+import threading
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from fastapi import Header, HTTPException, Request, status
@@ -28,10 +30,15 @@ from app.core.logging import get_logger
 
 logger = get_logger("core.security")
 
-MAX_REQUESTS_PER_MINUTE_PER_IP: int = 50
+MAX_REQUESTS_PER_MINUTE_PER_IP: int = 240
+CATALOG_READ_RATE_LIMIT_PER_MINUTE: int = 240
+GENERAL_READ_RATE_LIMIT_PER_MINUTE: int = 120
+SENSITIVE_RATE_LIMIT_PER_MINUTE: int = 30
 MAX_VIOLATIONS_BEFORE_BLACKLIST: int = 5
+DYNAMIC_IP_BAN_TTL_SECONDS: int = 300  # 5 minutos
+SENSITIVE_ABUSE_WINDOW_SECONDS: int = 300  # 5 minutos
 
-# Conjunto precargado de IPs maliciosas / escáneres conocidos
+# Conjunto precargado de IPs maliciosas / escáneres conocidos (bloqueo estático permanente)
 STATIC_IP_BLACKLIST: Set[str] = {
     "185.220.101.1",
     "45.155.205.233",
@@ -40,8 +47,176 @@ STATIC_IP_BLACKLIST: Set[str] = {
     "91.240.118.172",
 }
 
-# Conjunto activo en memoria (incluye autobloqueo dinámico en tiempo real)
-IP_BLACKLIST: Set[str] = set(STATIC_IP_BLACKLIST)
+
+class ExpiringIPBlacklist:
+    """
+    Lista negra thread-safe en memoria que combina:
+    - IPs estáticas conocidas (`STATIC_IP_BLACKLIST`) sin expiración.
+    - Bloqueos dinámicos temporales con TTL automático (por defecto 5 minutos) y limpieza
+      de entradas expiradas, evitando baneos permanentes por falsos positivos.
+    """
+
+    def __init__(
+        self,
+        static_ips: Iterable[str] = (),
+        default_ttl_seconds: int = DYNAMIC_IP_BAN_TTL_SECONDS,
+        max_dynamic_entries: int = 10_000,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._static_ips: Set[str] = set(static_ips)
+        self._dynamic_bans: Dict[str, float] = {}
+        self._dynamic_reasons: Dict[str, str] = {}
+        self._default_ttl_seconds: int = max(1, int(default_ttl_seconds))
+        self._max_dynamic_entries: int = max(100, int(max_dynamic_entries))
+        self._clock: Optional[Callable[[], float]] = clock
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.time()
+
+    def prune_expired(self, now: Optional[float] = None) -> int:
+        """Elimina todas las entradas dinámicas cuyo TTL expiró y retorna cuántas se limpiaron."""
+        with self._lock:
+            eff_now = self._now() if now is None else now
+            expired = [ip for ip, exp in self._dynamic_bans.items() if exp <= eff_now]
+            for ip in expired:
+                self._dynamic_bans.pop(ip, None)
+                self._dynamic_reasons.pop(ip, None)
+            return len(expired)
+
+    def _evict_if_full(self, now: float) -> None:
+        self.prune_expired(now=now)
+        while len(self._dynamic_bans) >= self._max_dynamic_entries:
+            oldest_ip = min(self._dynamic_bans, key=lambda k: self._dynamic_bans[k])
+            self._dynamic_bans.pop(oldest_ip, None)
+            self._dynamic_reasons.pop(oldest_ip, None)
+
+    def ban(
+        self,
+        ip: str,
+        ttl_seconds: Optional[float] = None,
+        reason: str = "",
+    ) -> float:
+        """Bloquea temporalmente una IP por `ttl_seconds` (o el TTL por defecto) y retorna su expiración."""
+        with self._lock:
+            eff_now = self._now()
+            self.prune_expired(now=eff_now)
+            if ip in self._static_ips:
+                return float("inf")
+            eff_ttl = float(self._default_ttl_seconds if ttl_seconds is None else ttl_seconds)
+            if ip not in self._dynamic_bans:
+                self._evict_if_full(eff_now)
+            expires_at = eff_now + max(0.0, eff_ttl)
+            self._dynamic_bans[ip] = expires_at
+            if reason:
+                self._dynamic_reasons[ip] = reason
+            return expires_at
+
+    def add(self, ip: str) -> None:
+        """Compatibilidad tipo Set: agrega una IP como bloqueo temporal con TTL por defecto."""
+        self.ban(ip)
+
+    def discard(self, ip: str) -> None:
+        with self._lock:
+            self._static_ips.discard(ip)
+            self._dynamic_bans.pop(ip, None)
+            self._dynamic_reasons.pop(ip, None)
+
+    def remove(self, ip: str) -> None:
+        with self._lock:
+            self.prune_expired()
+            if ip not in self._static_ips and ip not in self._dynamic_bans:
+                raise KeyError(ip)
+            self.discard(ip)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._static_ips.clear()
+            self._dynamic_bans.clear()
+            self._dynamic_reasons.clear()
+
+    def update(self, ips: Iterable[str]) -> None:
+        with self._lock:
+            for ip in ips:
+                if ip in STATIC_IP_BLACKLIST:
+                    self._static_ips.add(ip)
+                else:
+                    self.ban(ip)
+
+    def reset(self) -> None:
+        """Limpia los bloqueos dinámicos y restaura `STATIC_IP_BLACKLIST`."""
+        with self._lock:
+            self._dynamic_bans.clear()
+            self._dynamic_reasons.clear()
+            self._static_ips = set(STATIC_IP_BLACKLIST)
+
+    def is_static(self, ip: str) -> bool:
+        with self._lock:
+            return ip in self._static_ips
+
+    def is_dynamically_banned(self, ip: str, now: Optional[float] = None) -> bool:
+        with self._lock:
+            eff_now = self._now() if now is None else now
+            self.prune_expired(now=eff_now)
+            return ip in self._dynamic_bans and ip not in self._static_ips
+
+    def remaining_ttl(self, ip: str, now: Optional[float] = None) -> int:
+        with self._lock:
+            eff_now = self._now() if now is None else now
+            self.prune_expired(now=eff_now)
+            if ip in self._static_ips:
+                return -1
+            exp = self._dynamic_bans.get(ip)
+            if exp is None:
+                return 0
+            return max(1, math.ceil(exp - eff_now))
+
+    def dynamic_count(self, now: Optional[float] = None) -> int:
+        with self._lock:
+            eff_now = self._now() if now is None else now
+            self.prune_expired(now=eff_now)
+            return len(self._dynamic_bans)
+
+    def active_dynamic_bans(self, now: Optional[float] = None) -> Dict[str, float]:
+        with self._lock:
+            eff_now = self._now() if now is None else now
+            self.prune_expired(now=eff_now)
+            return dict(self._dynamic_bans)
+
+    def __contains__(self, ip: object) -> bool:
+        if not isinstance(ip, str):
+            return False
+        with self._lock:
+            self.prune_expired()
+            return ip in self._static_ips or ip in self._dynamic_bans
+
+    def __iter__(self) -> Iterator[str]:
+        with self._lock:
+            self.prune_expired()
+            return iter(list(self._static_ips | set(self._dynamic_bans.keys())))
+
+    def __len__(self) -> int:
+        with self._lock:
+            self.prune_expired()
+            return len(self._static_ips | set(self._dynamic_bans.keys()))
+
+
+# Lista negra activa en memoria (estática + autobloqueos dinámicos con TTL de 5 minutos)
+IP_BLACKLIST = ExpiringIPBlacklist(
+    static_ips=STATIC_IP_BLACKLIST,
+    default_ttl_seconds=DYNAMIC_IP_BAN_TTL_SECONDS,
+)
+
+
+def ban_ip_temporarily(
+    ip: str,
+    ttl_seconds: Optional[float] = None,
+    reason: str = "",
+) -> float:
+    """Agrega una IP a `IP_BLACKLIST` de forma temporal con el TTL configurado (5 min por defecto)."""
+    eff_ttl = settings.WAF_DYNAMIC_BAN_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    return IP_BLACKLIST.ban(ip, ttl_seconds=eff_ttl, reason=reason)
+
 
 # Patrones de ataque WAF (SQL Injection y Cross-Site Scripting)
 WAF_MALICIOUS_PATTERNS = re.compile(
@@ -61,6 +236,17 @@ WAF_MALICIOUS_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+# Patrones de Path Traversal (incluye variantes decodificadas de %2e%2e%2f / %252e%252e%252f)
+WAF_PATH_TRAVERSAL_PATTERNS = re.compile(
+    r"(?:"
+    r"(?:^|[/\\?&=;\s])\.\.[/\\]"
+    r"|/etc/(?:passwd|shadow|hosts)\b"
+    r"|/proc/self/"
+    r"|(?:^|[/\\])(?:boot\.ini|win\.ini)\b"
+    r")",
+    re.IGNORECASE,
+)
+
 # Herramientas de ataque automatizado bloqueadas en capa de API / WAF
 BLOCKED_ATTACK_USER_AGENTS = (
     "sqlmap",
@@ -73,6 +259,63 @@ BLOCKED_ATTACK_USER_AGENTS = (
     "zgrab",
     "nuclei",
 )
+
+CATALOG_READ_EXACT_PATHS: FrozenSet[str] = frozenset(
+    {
+        "/api/v1/products",
+        "/api/v1/categories",
+        "/api/v1/stores",
+        "/api/v1/filters",
+        "/api/v1/notifications/price-drops",
+        "/api/v1/image-proxy",
+        "/products",
+    }
+)
+CATALOG_READ_PREFIXES: Tuple[str, ...] = (
+    "/api/v1/products/",
+    "/api/v1/categories/",
+    "/api/v1/stores/",
+    "/api/v1/filters/",
+)
+SENSITIVE_ABUSE_PREFIXES: Tuple[str, ...] = (
+    "/api/v1/auth/",
+    "/api/v1/payments/",
+)
+
+
+def is_catalog_read_endpoint(method: str, path: str) -> bool:
+    """Identifica rutas de lectura de catálogo servidas desde caché RAM."""
+    if (method or "GET").upper() not in {"GET", "HEAD"}:
+        return False
+    norm_path = (path or "").rstrip("/") or "/"
+    return norm_path in CATALOG_READ_EXACT_PATHS or norm_path.startswith(CATALOG_READ_PREFIXES)
+
+
+def is_sensitive_auth_or_payment_endpoint(method: str, path: str) -> bool:
+    """Identifica endpoints mutantes sensibles de autenticación/OTP y pagos."""
+    if (method or "GET").upper() not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return False
+    norm_path = (path or "").rstrip("/") or "/"
+    return norm_path.startswith(SENSITIVE_ABUSE_PREFIXES)
+
+
+def classify_rate_limit_policy(method: str, path: str) -> Tuple[str, int, bool]:
+    """
+    Determina `(scope, max_requests_per_minute, allow_temp_ban_on_abuse)` según el endpoint:
+    - Lecturas de catálogo en caché RAM (`GET /products*`, `/categories`, `/stores`, etc.):
+      mínimo 240/min por IP y NUNCA banea en `IP_BLACKLIST`.
+    - Endpoints sensibles de auth/pagos (`POST /auth/*`, `POST /payments/*`):
+      30/min por IP y permite ban temporal (TTL) ante abuso reiterado.
+    - Lecturas generales: 120/min por IP sin ban.
+    - Escrituras generales: 120/min por IP en middleware (el detalle usa `check_write_rate_limit`).
+    """
+    if is_catalog_read_endpoint(method, path):
+        return ("catalog_read", max(1, int(settings.RATE_LIMIT_READ_PER_MINUTE)), False)
+    if is_sensitive_auth_or_payment_endpoint(method, path):
+        return ("sensitive", max(1, int(settings.RATE_LIMIT_SENSITIVE_PER_MINUTE)), True)
+    if (method or "GET").upper() in {"GET", "HEAD", "OPTIONS"}:
+        return ("read", max(1, int(settings.RATE_LIMIT_GENERAL_READ_PER_MINUTE)), False)
+    return ("general_write", max(1, int(settings.RATE_LIMIT_GENERAL_READ_PER_MINUTE)), False)
 
 # Dominios retail verificados permitidos
 ALLOWED_RETAIL_DOMAINS = {
@@ -138,43 +381,95 @@ async def verify_admin_api_key(
 # ==============================================================================
 
 class InMemoryRateLimiter:
-    """Ventana deslizante de 60s por IP con seguimiento de infracciones consecutivas."""
+    """Ventana deslizante de 60s por IP, thread-safe, sin autobloqueo por lectura de catálogo."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        clock: Optional[Callable[[], float]] = None,
+        max_keys: int = 20_000,
+    ) -> None:
+        self._lock = threading.RLock()
         self._requests: Dict[str, List[float]] = defaultdict(list)
         self._violation_counts: Dict[str, int] = defaultdict(int)
+        self._sensitive_abuse_hits: Dict[str, List[float]] = defaultdict(list)
+        self._clock: Optional[Callable[[], float]] = clock
+        self._max_keys: int = max(100, int(max_keys))
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.time()
+
+    def _evict_stale_keys(self, now: float, window_seconds: int) -> None:
+        if len(self._requests) < self._max_keys:
+            return
+        cutoff = now - window_seconds
+        for k in list(self._requests.keys()):
+            kept = [ts for ts in self._requests[k] if ts > cutoff]
+            if kept:
+                self._requests[k] = kept
+            else:
+                self._requests.pop(k, None)
+                self._violation_counts.pop(k, None)
+        while len(self._requests) >= self._max_keys:
+            oldest_key = next(iter(self._requests))
+            self._requests.pop(oldest_key, None)
+            self._violation_counts.pop(oldest_key, None)
 
     def is_allowed(
-        self, client_ip: str, max_requests: int = MAX_REQUESTS_PER_MINUTE_PER_IP, window_seconds: int = 60, scope: str = "default"
-    ) -> tuple[bool, int]:
-        now = time.time()
-        window_start = now - window_seconds
-        key = f"{scope}:{client_ip}"
+        self,
+        client_ip: str,
+        max_requests: int = MAX_REQUESTS_PER_MINUTE_PER_IP,
+        window_seconds: int = 60,
+        scope: str = "default",
+    ) -> Tuple[bool, int]:
+        with self._lock:
+            now = self._now()
+            window_start = now - window_seconds
+            key = f"{scope}:{client_ip}"
 
-        timestamps = [ts for ts in self._requests[key] if ts > window_start]
-        self._requests[key] = timestamps
+            timestamps = [ts for ts in self._requests.get(key, ()) if ts > window_start]
+            if timestamps:
+                self._requests[key] = timestamps
+            else:
+                self._requests.pop(key, None)
 
-        if len(timestamps) >= max_requests:
-            self._violation_counts[client_ip] += 1
-            if self._violation_counts[client_ip] >= MAX_VIOLATIONS_BEFORE_BLACKLIST:
-                IP_BLACKLIST.add(client_ip)
-                logger.warning(
-                    f"IP {client_ip} agregada dinámicamente a IP_BLACKLIST tras {self._violation_counts[client_ip]} infracciones de Rate Limit"
-                )
-            earliest = timestamps[0]
-            retry_after = max(1, int(window_seconds - (now - earliest)))
-            return False, retry_after
+            if len(timestamps) >= max_requests:
+                self._violation_counts[key] += 1
+                earliest = timestamps[0]
+                retry_after = max(1, math.ceil((earliest + window_seconds) - now))
+                return False, retry_after
 
-        self._violation_counts[client_ip] = 0
-        self._requests[key].append(now)
-        return True, 0
+            if key not in self._requests:
+                self._evict_stale_keys(now, window_seconds)
+            self._violation_counts[key] = 0
+            self._requests[key].append(now)
+            return True, 0
+
+    def record_sensitive_abuse(
+        self,
+        client_ip: str,
+        window_seconds: int = SENSITIVE_ABUSE_WINDOW_SECONDS,
+    ) -> int:
+        """Registra un rechazo 429 en endpoints sensibles (auth/pagos) dentro de la ventana deslizante."""
+        with self._lock:
+            now = self._now()
+            window_start = now - window_seconds
+            hits = [ts for ts in self._sensitive_abuse_hits.get(client_ip, ()) if ts > window_start]
+            hits.append(now)
+            self._sensitive_abuse_hits[client_ip] = hits
+            return len(hits)
+
+    def clear_sensitive_abuse(self, client_ip: str) -> None:
+        """Limpia el contador de abuso en endpoints sensibles para la IP dada."""
+        with self._lock:
+            self._sensitive_abuse_hits.pop(client_ip, None)
 
     def reset(self) -> None:
         """Reinicia los contadores y restaura IP_BLACKLIST a su estado base para pruebas automatizadas."""
-        self._requests.clear()
-        self._violation_counts.clear()
-        IP_BLACKLIST.clear()
-        IP_BLACKLIST.update(STATIC_IP_BLACKLIST)
+        with self._lock:
+            self._requests.clear()
+            self._violation_counts.clear()
+            self._sensitive_abuse_hits.clear()
+            IP_BLACKLIST.reset()
 
 
 rate_limiter = InMemoryRateLimiter()
@@ -191,9 +486,19 @@ def get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "127.0.0.1"
 
 
+def _multi_unquote(value: str, rounds: int = 2) -> str:
+    decoded = value
+    for _ in range(rounds):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    return decoded
+
+
 def inspect_request_for_waf_threats(request: Request) -> Optional[str]:
     """
-    Inspecciona URL, query params y cabeceras en busca de payloads SQLi/XSS
+    Inspecciona URL, query params y cabeceras en busca de payloads SQLi/XSS, path traversal
     o herramientas de ataque automatizado (sqlmap, nikto, masscan, etc.).
     """
     ua = (request.headers.get("User-Agent") or "").lower()
@@ -201,30 +506,44 @@ def inspect_request_for_waf_threats(request: Request) -> Optional[str]:
         if tool in ua:
             return f"Blocked automated attack scanner User-Agent: {tool}"
 
-    raw_path = unquote(request.url.path or "")
-    raw_query = unquote(request.url.query or "")
-    combined = f"{raw_path} {raw_query}"
+    raw_path_bytes = request.scope.get("raw_path")
+    raw_path_str = (
+        raw_path_bytes.decode("latin-1", errors="ignore")
+        if isinstance(raw_path_bytes, (bytes, bytearray))
+        else ""
+    )
+    decoded_raw_path = _multi_unquote(raw_path_str)
+    decoded_path = _multi_unquote(request.url.path or "")
+    decoded_query = _multi_unquote(request.url.query or "")
+    combined = f"{decoded_raw_path} {decoded_path} {decoded_query}"
+
     if WAF_MALICIOUS_PATTERNS.search(combined):
         return "Blocked SQLi/XSS payload in URL/query"
+    if WAF_PATH_TRAVERSAL_PATTERNS.search(combined):
+        return "Blocked path traversal payload in URL/query"
 
     for hdr_name in ("X-Search", "Referer", "X-Custom-Payload"):
         hdr_val = request.headers.get(hdr_name)
-        if hdr_val and WAF_MALICIOUS_PATTERNS.search(unquote(hdr_val)):
-            return f"Blocked SQLi/XSS payload in header {hdr_name}"
+        if hdr_val:
+            decoded_hdr = _multi_unquote(hdr_val)
+            if WAF_MALICIOUS_PATTERNS.search(decoded_hdr):
+                return f"Blocked SQLi/XSS payload in header {hdr_name}"
+            if WAF_PATH_TRAVERSAL_PATTERNS.search(decoded_hdr):
+                return f"Blocked path traversal payload in header {hdr_name}"
 
     return None
 
 
 class RateLimitAndWAFMiddleware(BaseHTTPMiddleware):
     """
-    Middleware de Seguridad Integral (WAF + Blacklist + Rate Limiting de 50 req/min por IP):
+    Middleware de Seguridad Integral (WAF + Blacklist con TTL + Rate Limiting diferenciado por IP):
     1. Excluye /ping (para UptimeRobot).
-    2. Rechaza inmediatamente con HTTP 403 Forbidden cualquier IP en IP_BLACKLIST.
-    3. Inspecciona payloads SQLi/XSS y escáneres de ataque: si detecta ataque, agrega la IP
-       a IP_BLACKLIST y responde HTTP 403 Forbidden antes de tocar rutas o base de datos.
-    4. Controla ventana deslizante de 60s con máximo 50 peticiones por minuto por IP.
-       En la petición #51 dentro del mismo minuto devuelve HTTP 429 Too Many Requests con
-       Retry-After: 60 y si reincide 5 veces seguidas la agrega a IP_BLACKLIST.
+    2. Rechaza con HTTP 403 Forbidden cualquier IP en IP_BLACKLIST (estática o con ban temporal vigente).
+    3. Inspecciona payloads SQLi/XSS, path traversal y escáneres de ataque: si detecta ataque real,
+       agrega la IP a IP_BLACKLIST de forma temporal (TTL 5 min) y responde HTTP 403 Forbidden.
+    4. Aplica límites diferenciados (240/min en lectura de catálogo en RAM, 120/min lectura general,
+       30/min en rutas sensibles auth/pagos). Exceder el límite en lecturas devuelve HTTP 429 con
+       Retry-After sin banear la IP; solo abuso reiterado en rutas sensibles activa ban temporal 403.
     """
 
     async def dispatch(self, request: Request, call_next):
@@ -233,55 +552,99 @@ class RateLimitAndWAFMiddleware(BaseHTTPMiddleware):
 
         client_ip = get_client_ip(request)
 
-        # 1. Verificar si la IP ya está en la lista negra (IP_BLACKLIST)
+        # 1. Verificar si la IP está en la lista negra (estática o ban dinámico vigente)
         if client_ip in IP_BLACKLIST:
+            remaining = IP_BLACKLIST.remaining_ttl(client_ip)
+            headers = {"Retry-After": str(remaining)} if remaining > 0 else None
             logger.warning(f"WAF 403: Petición rechazada para IP en lista negra {client_ip}")
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
+                headers=headers,
                 content={
                     "detail": f"Acceso bloqueado por WAF: La IP {client_ip} se encuentra en IP_BLACKLIST."
                 },
             )
 
-        # 2. Inspección WAF Anti-SQLi / Anti-XSS / Anti-Scanner
+        # 2. Inspección WAF Anti-SQLi / Anti-XSS / Path Traversal / Anti-Scanner
         threat = inspect_request_for_waf_threats(request)
         if threat:
-            IP_BLACKLIST.add(client_ip)
-            logger.warning(f"WAF Auto-Blacklist para IP {client_ip}: {threat}")
+            ttl_seconds = max(1, int(settings.WAF_DYNAMIC_BAN_TTL_SECONDS))
+            ban_ip_temporarily(client_ip, ttl_seconds=ttl_seconds, reason=threat)
+            logger.warning(f"WAF Auto-Blacklist temporal ({ttl_seconds}s) para IP {client_ip}: {threat}")
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
+                headers={"Retry-After": str(ttl_seconds)},
                 content={
-                    "detail": f"Acceso denegado por WAF ({threat}). IP {client_ip} agregada a IP_BLACKLIST."
+                    "detail": f"Acceso denegado por WAF ({threat}). IP {client_ip} agregada temporalmente a IP_BLACKLIST."
                 },
             )
 
-        # 3. Rate Limiting por IP: máximo 50 peticiones por minuto por IP
-        max_req = min(MAX_REQUESTS_PER_MINUTE_PER_IP, settings.RATE_LIMIT_READ_PER_MINUTE)
-        allowed, _ = rate_limiter.is_allowed(
-            client_ip, max_requests=max_req, window_seconds=60, scope="read"
+        # 3. Rate Limiting diferenciado por tipo de endpoint
+        scope, max_req, allow_temp_ban_on_abuse = classify_rate_limit_policy(
+            request.method, request.url.path
+        )
+        allowed, retry_after = rate_limiter.is_allowed(
+            client_ip, max_requests=max_req, window_seconds=60, scope=scope
         )
         if not allowed:
-            if client_ip in IP_BLACKLIST:
-                return JSONResponse(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    content={
-                        "detail": f"IP {client_ip} bloqueada en IP_BLACKLIST por abuso reiterado de Rate Limit."
-                    },
-                )
+            if allow_temp_ban_on_abuse:
+                abuse_count = rate_limiter.record_sensitive_abuse(client_ip)
+                if abuse_count >= MAX_VIOLATIONS_BEFORE_BLACKLIST:
+                    ttl_seconds = max(1, int(settings.WAF_DYNAMIC_BAN_TTL_SECONDS))
+                    ban_ip_temporarily(
+                        client_ip,
+                        ttl_seconds=ttl_seconds,
+                        reason=f"Abuso reiterado de Rate Limit en {request.method} {request.url.path}",
+                    )
+                    rate_limiter.clear_sensitive_abuse(client_ip)
+                    logger.warning(
+                        f"IP {client_ip} bloqueada temporalmente ({ttl_seconds}s) en IP_BLACKLIST por abuso reiterado en {request.url.path}"
+                    )
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        headers={"Retry-After": str(ttl_seconds)},
+                        content={
+                            "detail": f"IP {client_ip} bloqueada temporalmente en IP_BLACKLIST por abuso reiterado en endpoints sensibles."
+                        },
+                    )
             return JSONResponse(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                headers={"Retry-After": "60"},
+                headers={"Retry-After": str(max(1, int(retry_after)))},
                 content={
-                    "detail": "Rate limit exceeded: máximo 50 consultas por minuto por IP."
+                    "detail": f"Rate limit exceeded: máximo {max_req} consultas por minuto por IP."
                 },
             )
 
         request.state.rate_limit_checked = True
-        return await call_next(request)
+        response = await call_next(request)
+
+        # 4. Abuso reiterado en endpoints sensibles de auth/pagos (429 emitidos por la ruta)
+        if allow_temp_ban_on_abuse and response.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            abuse_count = rate_limiter.record_sensitive_abuse(client_ip)
+            if abuse_count >= MAX_VIOLATIONS_BEFORE_BLACKLIST:
+                ttl_seconds = max(1, int(settings.WAF_DYNAMIC_BAN_TTL_SECONDS))
+                ban_ip_temporarily(
+                    client_ip,
+                    ttl_seconds=ttl_seconds,
+                    reason=f"Abuso reiterado en {request.method} {request.url.path}",
+                )
+                rate_limiter.clear_sensitive_abuse(client_ip)
+                logger.warning(
+                    f"IP {client_ip} bloqueada temporalmente ({ttl_seconds}s) tras {abuse_count} respuestas 429 en {request.url.path}"
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    headers={"Retry-After": str(ttl_seconds)},
+                    content={
+                        "detail": f"IP {client_ip} bloqueada temporalmente en IP_BLACKLIST por abuso reiterado en endpoints sensibles."
+                    },
+                )
+
+        return response
 
 
 async def check_read_rate_limit(request: Request) -> None:
-    """Limita lecturas a 50 peticiones por minuto por IP (RATE_LIMIT_READ_PER_MINUTE)."""
+    """Limita lecturas según la política del endpoint (240/min catálogo en RAM, 120/min general)."""
     if getattr(request.state, "rate_limit_checked", False):
         return
     ip = get_client_ip(request)
@@ -290,15 +653,16 @@ async def check_read_rate_limit(request: Request) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Acceso bloqueado: IP {ip} en lista negra.",
         )
+    scope, max_req, _ = classify_rate_limit_policy(request.method, request.url.path)
     allowed, retry_after = rate_limiter.is_allowed(
-        ip, max_requests=min(MAX_REQUESTS_PER_MINUTE_PER_IP, settings.RATE_LIMIT_READ_PER_MINUTE), window_seconds=60, scope="read"
+        ip, max_requests=max_req, window_seconds=60, scope=scope
     )
     if not allowed:
         logger.warning("Rate limit de lectura excedido", extra={"client_ip": ip})
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Rate limit exceeded: máximo 50 consultas por minuto por IP.",
-            headers={"Retry-After": "60"},
+            detail=f"Rate limit exceeded: máximo {max_req} consultas por minuto por IP.",
+            headers={"Retry-After": str(max(1, int(retry_after)))},
         )
 
 
@@ -411,7 +775,7 @@ async def verify_api_token_or_client(
     for blocked in BLOCKED_ATTACK_USER_AGENTS:
         if blocked in ua:
             ip = get_client_ip(request)
-            IP_BLACKLIST.add(ip)
+            ban_ip_temporarily(ip, reason=f"Blocked attack scanner User-Agent: {blocked}")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Cliente bloqueado por seguridad: {blocked}",
