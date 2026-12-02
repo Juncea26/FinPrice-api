@@ -337,8 +337,14 @@ class Subscription(Base):
     plan = Column(String(20), nullable=False, default="free")
     status = Column(String(20), nullable=False, default="active")
     provider = Column(String(30), nullable=False, default="none")
+    provider_subscription_id = Column(String(120), nullable=True, index=True)
     expires_at = Column(DateTime, nullable=True)
     auto_renew = Column(Boolean, nullable=False, default=False)
+    saved_card_brand = Column(String(40), nullable=True)
+    saved_card_last4 = Column(String(4), nullable=True)
+    saved_card_exp_month = Column(Integer, nullable=True)
+    saved_card_exp_year = Column(Integer, nullable=True)
+    saved_card_holder = Column(String(150), nullable=True)
     created_at = Column(DateTime, nullable=False, default=utc_now_naive)
     updated_at = Column(
         DateTime,

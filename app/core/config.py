@@ -10,8 +10,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 load_dotenv()
 
 # Constantes fijas e inmutables en servidor para Plan Pro (NUNCA confiar en monto del cliente)
-PRO_PLAN_AMOUNT_PEN: str = "30.00"
-PRO_PLAN_AMOUNT_FLOAT: float = 30.0
+PRO_PLAN_AMOUNT_PEN: str = "10.00"
+PRO_PLAN_AMOUNT_FLOAT: float = 10.0
 PRO_PLAN_CURRENCY: str = "PEN"
 PRO_PLAN_DURATION_DAYS: int = 30
 
@@ -202,6 +202,10 @@ class Settings(BaseSettings):
     @property
     def PRO_PLAN_AMOUNT_PEN(self) -> str:
         return PRO_PLAN_AMOUNT_PEN
+
+    @property
+    def PRO_PLAN_AMOUNT_FLOAT(self) -> float:
+        return PRO_PLAN_AMOUNT_FLOAT
 
     @property
     def PRO_PLAN_DURATION_DAYS(self) -> int:

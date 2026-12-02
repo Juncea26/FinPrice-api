@@ -285,7 +285,37 @@ def _ensure_new_columns(sync_conn) -> None:
         sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub)"))
 
     if "subscriptions" in existing_tables:
+        sub_cols = {c["name"] for c in inspector.get_columns("subscriptions")}
+        if dialect_name == "sqlite":
+            if "provider_subscription_id" not in sub_cols:
+                sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN provider_subscription_id VARCHAR(120)"))
+            if "auto_renew" not in sub_cols:
+                sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN auto_renew BOOLEAN NOT NULL DEFAULT 0"))
+            if "saved_card_brand" not in sub_cols:
+                sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN saved_card_brand VARCHAR(40)"))
+            if "saved_card_last4" not in sub_cols:
+                sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN saved_card_last4 VARCHAR(4)"))
+            if "saved_card_exp_month" not in sub_cols:
+                sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN saved_card_exp_month INTEGER"))
+            if "saved_card_exp_year" not in sub_cols:
+                sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN saved_card_exp_year INTEGER"))
+            if "saved_card_holder" not in sub_cols:
+                sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN saved_card_holder VARCHAR(150)"))
+        else:
+            sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS provider_subscription_id VARCHAR(120)"))
+            sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS auto_renew BOOLEAN NOT NULL DEFAULT FALSE"))
+            sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS saved_card_brand VARCHAR(40)"))
+            sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS saved_card_last4 VARCHAR(4)"))
+            sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS saved_card_exp_month INTEGER"))
+            sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS saved_card_exp_year INTEGER"))
+            sync_conn.execute(text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS saved_card_holder VARCHAR(150)"))
         sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_subscriptions_user_id ON subscriptions (user_id)"))
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_subscriptions_provider_subscription_id "
+                "ON subscriptions (provider_subscription_id)"
+            )
+        )
 
     if "payment_transactions" in existing_tables:
         pt_cols = {c["name"] for c in inspector.get_columns("payment_transactions")}

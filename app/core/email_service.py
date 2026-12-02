@@ -90,20 +90,20 @@ def _build_otp_email_content(
     return subject, html_content
 
 
-async def send_otp_email(
+async def _send_brevo_html_email(
     to_email: str,
-    code: str,
-    purpose: str,
-    full_name: str | None = None,
+    subject: str,
+    html_content: str,
+    *,
+    context_label: str = "transactional",
 ) -> bool:
     """
-    Envía un correo transaccional con un código OTP de 6 dígitos usando Brevo API v3.
+    Envía un correo HTML transaccional usando Brevo API v3 (`httpx.AsyncClient`).
     Retorna `True` si Brevo aceptó el envío (HTTP 2xx), o `False` si faltan credenciales o falla la API.
     """
     api_key = (settings.BREVO_API_KEY or "").strip()
     sender_email = (settings.BREVO_SENDER_EMAIL or "").strip()
     sender_name = (settings.BREVO_SENDER_NAME or "FinPrice").strip() or "FinPrice"
-    expire_minutes = max(1, int(settings.OTP_EXPIRE_MINUTES or 10))
 
     if not api_key or not sender_email:
         missing = []
@@ -112,16 +112,9 @@ async def send_otp_email(
         if not sender_email:
             missing.append("BREVO_SENDER_EMAIL")
         logger.warning(
-            f"Brevo no configurado ({', '.join(missing)} ausente); no se envió el correo OTP."
+            f"Brevo no configurado ({', '.join(missing)} ausente); no se envió el correo {context_label}."
         )
         return False
-
-    subject, html_content = _build_otp_email_content(
-        code=code,
-        purpose=purpose,
-        full_name=full_name,
-        expire_minutes=expire_minutes,
-    )
 
     headers = {
         "api-key": api_key,
@@ -144,7 +137,7 @@ async def send_otp_email(
             )
     except Exception as exc:
         logger.warning(
-            f"Error de red al enviar correo OTP ({purpose}) vía Brevo: {type(exc).__name__}"
+            f"Error de red al enviar correo {context_label} vía Brevo: {type(exc).__name__}"
         )
         return False
 
@@ -152,6 +145,31 @@ async def send_otp_email(
         return True
 
     logger.warning(
-        f"Brevo API rechazó envío de correo OTP ({purpose}) con status HTTP {resp.status_code}."
+        f"Brevo API rechazó envío de correo {context_label} con status HTTP {resp.status_code}."
     )
     return False
+
+
+async def send_otp_email(
+    to_email: str,
+    code: str,
+    purpose: str,
+    full_name: str | None = None,
+) -> bool:
+    """
+    Envía un correo transaccional con un código OTP de 6 dígitos usando Brevo API v3.
+    Retorna `True` si Brevo aceptó el envío (HTTP 2xx), o `False` si faltan credenciales o falla la API.
+    """
+    expire_minutes = max(1, int(settings.OTP_EXPIRE_MINUTES or 10))
+    subject, html_content = _build_otp_email_content(
+        code=code,
+        purpose=purpose,
+        full_name=full_name,
+        expire_minutes=expire_minutes,
+    )
+    return await _send_brevo_html_email(
+        to_email=to_email,
+        subject=subject,
+        html_content=html_content,
+        context_label=f"OTP ({purpose})",
+    )

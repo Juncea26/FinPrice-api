@@ -441,6 +441,14 @@ def _normalize_otp_code(value: str) -> str:
     return cleaned
 
 
+class SavedCardSchema(BaseModel):
+    brand: str
+    last4: str
+    exp_month: Optional[int] = None
+    exp_year: Optional[int] = None
+    holder: Optional[str] = None
+
+
 class UserProfileSchema(BaseModel):
     id: str
     email: str
@@ -451,11 +459,12 @@ class UserProfileSchema(BaseModel):
     email_verified: bool = True
     created_at: Optional[str] = None
     plan: str = "free"
-    subscription_status: str = "active"
+    subscription_status: str = "none"
     subscription_expires_at: Optional[str] = None
     has_active_pro: bool = False
     auto_renew: bool = False
     provider: str = "none"
+    saved_card: Optional[SavedCardSchema] = None
 
 
 class AuthTokenResponseSchema(BaseModel):
@@ -607,7 +616,9 @@ class CancelSubscriptionResponseSchema(BaseModel):
     subscription_status: str
     subscription_expires_at: Optional[str] = None
     has_active_pro: bool = False
-    feedback_id: str
+    feedback_id: Optional[str] = None
+    already_cancelled: bool = False
+    saved_card: Optional[SavedCardSchema] = None
     message: str
 
 
@@ -706,11 +717,14 @@ _SCHEMA_CONTROL_CHAR_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
 class PaymentConfigResponseSchema(BaseModel):
     provider: str = "mercadopago"
     public_key: str = ""
-    plan_pro_price: float = 30.0
+    plan_pro_price: float = 10.0
     currency: str = "PEN"
     duration_days: int = 30
     configured: bool = False
     is_sandbox: bool = False
+    subscription_status: str = "none"
+    auto_renew: bool = False
+    saved_card: Optional[SavedCardSchema] = None
 
 
 class PaymentCheckoutRequestSchema(BaseModel):
@@ -723,6 +737,10 @@ class PaymentCheckoutRequestSchema(BaseModel):
     installments: int = Field(default=1, ge=1, le=12)
     payer_doc_type: Optional[str] = Field(default="DNI", max_length=20)
     payer_doc_number: Optional[str] = Field(default=None, max_length=30)
+    card_last4: Optional[str] = Field(default=None, max_length=4)
+    card_exp_month: Optional[int] = Field(default=None, ge=1, le=12)
+    card_exp_year: Optional[int] = Field(default=None, ge=2024, le=2099)
+    card_holder: Optional[str] = Field(default=None, max_length=150)
     idempotency_key: str = Field(..., min_length=8, max_length=128)
 
     @model_validator(mode="before")
@@ -790,6 +808,70 @@ class PaymentCheckoutRequestSchema(BaseModel):
             raise ValueError("El número de documento del pagador contiene caracteres inválidos.")
         return cleaned
 
+    @field_validator("card_last4", mode="before")
+    @classmethod
+    def validate_card_last4(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        if not cleaned:
+            return None
+        if not re.match(r"^\d{4}$", cleaned):
+            raise ValueError("El campo 'card_last4' debe contener exactamente 4 dígitos.")
+        return cleaned
+
+    @field_validator("card_exp_month", mode="before")
+    @classmethod
+    def validate_card_exp_month(cls, v: Any) -> Optional[int]:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            raise ValueError("El mes de vencimiento es inválido.")
+        if isinstance(v, str):
+            cleaned = v.strip()
+            if not cleaned:
+                return None
+            return int(cleaned)
+        return v
+
+    @field_validator("card_exp_year", mode="before")
+    @classmethod
+    def validate_card_exp_year(cls, v: Any) -> Optional[int]:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            raise ValueError("El año de vencimiento es inválido.")
+        if isinstance(v, str):
+            cleaned = v.strip()
+            if not cleaned:
+                return None
+            yr = int(cleaned)
+        else:
+            yr = int(v)
+        if 24 <= yr <= 99:
+            yr += 2000
+        return yr
+
+    @field_validator("card_holder")
+    @classmethod
+    def validate_card_holder(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if _SCHEMA_CONTROL_CHAR_PATTERN.search(cleaned):
+            raise ValueError("El nombre del titular contiene caracteres de control no permitidos.")
+        cleaned = re.sub(r"<[^>]+>", "", cleaned).strip()
+        if not cleaned:
+            return None
+        digits_only = re.sub(r"[\s\-]", "", cleaned)
+        if re.search(r"\d{13,19}", digits_only):
+            raise ValueError(
+                "Por seguridad PCI-DSS, el campo 'card_holder' no puede contener un número de tarjeta."
+            )
+        return cleaned
+
     @field_validator("idempotency_key")
     @classmethod
     def validate_idempotency_uuid(cls, v: str) -> str:
@@ -808,6 +890,10 @@ class PaymentCheckoutRequestSchema(BaseModel):
             elif self.payment_method_id != "yape":
                 raise ValueError("Para payment_method='yape', payment_method_id debe ser 'yape'.")
             self.installments = 1
+            self.card_last4 = None
+            self.card_exp_month = None
+            self.card_exp_year = None
+            self.card_holder = None
         else:
             if not self.payment_method_id:
                 raise ValueError(
@@ -852,14 +938,30 @@ class PaymentCheckoutResponseSchema(BaseModel):
     message: str
     order_id: Optional[str] = None
     payment_id: Optional[str] = None
+    preapproval_id: Optional[str] = None
     payment_method: str
     payment_method_id: str
-    amount_pen: float = 30.0
+    amount_pen: float = 10.0
     currency: str = "PEN"
     plan: str = "free"
+    subscription_status: str = "none"
     has_active_pro: bool = False
+    auto_renew: bool = False
     expires_at: Optional[str] = None
+    saved_card: Optional[SavedCardSchema] = None
     idempotent_replay: bool = False
+
+
+class DeleteSavedCardResponseSchema(BaseModel):
+    deleted: bool = True
+    subscription_cancelled: bool = False
+    plan: str = "free"
+    subscription_status: str = "none"
+    subscription_expires_at: Optional[str] = None
+    has_active_pro: bool = False
+    auto_renew: bool = False
+    saved_card: Optional[SavedCardSchema] = None
+    message: str
 
 
 class MercadoPagoWebhookResponseSchema(BaseModel):

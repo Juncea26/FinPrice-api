@@ -326,49 +326,85 @@ async def verify_google_id_token(id_token: str) -> Dict[str, Any]:
     }
 
 
+def extract_saved_card(sub: Optional[Subscription]) -> Optional[Dict[str, Any]]:
+    """Extrae los metadatos PCI-safe de la tarjeta guardada (sin PAN ni CVV) para Tu Billetera Fin."""
+    if sub is None:
+        return None
+    last4 = (getattr(sub, "saved_card_last4", None) or "").strip()
+    if not last4:
+        return None
+    brand = (getattr(sub, "saved_card_brand", None) or "card").strip().lower() or "card"
+    holder = getattr(sub, "saved_card_holder", None)
+    clean_holder = holder.strip() if isinstance(holder, str) and holder.strip() else None
+    return {
+        "brand": brand,
+        "last4": last4,
+        "exp_month": getattr(sub, "saved_card_exp_month", None),
+        "exp_year": getattr(sub, "saved_card_exp_year", None),
+        "holder": clean_holder,
+    }
+
+
 def compute_subscription_state(
     sub: Optional[Subscription],
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Calcula el estado efectivo de la suscripción (plan, status, expiración y acceso Pro activo)."""
+    """Calcula el estado efectivo de la suscripción (plan, status, expiración, tarjeta segura y acceso Pro activo)."""
     ref_now = now or datetime.now(timezone.utc).replace(tzinfo=None)
     if sub is None:
         return {
             "plan": "free",
-            "subscription_status": "active",
+            "subscription_status": "none",
             "subscription_expires_at": None,
             "has_active_pro": False,
             "auto_renew": False,
             "provider": "none",
+            "saved_card": None,
         }
 
     plan = (sub.plan or "free").strip().lower()
-    raw_status = (sub.status or "active").strip().lower()
+    raw_status = (sub.status or "none").strip().lower()
+    if raw_status == "canceled":
+        raw_status = "cancelled"
+
     expires_at = sub.expires_at
     if expires_at is not None and expires_at.tzinfo is not None:
         expires_at = expires_at.astimezone(timezone.utc).replace(tzinfo=None)
 
-    effective_status = raw_status
+    effective_status = "none"
     has_active_pro = False
+    effective_auto_renew = False
 
     if plan == "pro":
         if expires_at is not None and expires_at <= ref_now:
             effective_status = "expired"
             has_active_pro = False
+            effective_auto_renew = False
         elif raw_status == "active":
+            effective_status = "active"
             has_active_pro = True
-        elif raw_status == "canceled":
+            effective_auto_renew = bool(sub.auto_renew)
+        elif raw_status == "cancelled":
+            effective_status = "cancelled"
             has_active_pro = bool(expires_at is not None and expires_at > ref_now)
+            effective_auto_renew = False
         else:
+            effective_status = "none"
             has_active_pro = False
+            effective_auto_renew = False
+    else:
+        effective_status = "cancelled" if raw_status == "cancelled" else "none"
+        has_active_pro = False
+        effective_auto_renew = False
 
     return {
         "plan": plan,
         "subscription_status": effective_status,
         "subscription_expires_at": expires_at.isoformat() if expires_at else None,
         "has_active_pro": has_active_pro,
-        "auto_renew": bool(sub.auto_renew),
+        "auto_renew": effective_auto_renew,
         "provider": (sub.provider or "none").strip().lower(),
+        "saved_card": extract_saved_card(sub),
     }
 
 

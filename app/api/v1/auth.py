@@ -66,10 +66,13 @@ from app.models.schemas import (
     RegisterResponseSchema,
     ResendVerificationRequestSchema,
     ResetPasswordRequestSchema,
+    SavedCardSchema,
     UpdatePreferencesRequestSchema,
     UserProfileSchema,
     VerifyEmailRequestSchema,
 )
+from app.services.email_service import send_subscription_cancelled_email
+from app.services.payment_service import cancel_mercadopago_preapproval
 
 logger = get_logger("api.auth")
 
@@ -278,6 +281,8 @@ def _parse_preferred_categories(raw_json: Optional[str]) -> List[str]:
 def _serialize_user(user: User, sub: Optional[Subscription] = None) -> UserProfileSchema:
     effective_sub = sub if sub is not None else getattr(user, "subscription", None)
     sub_state = compute_subscription_state(effective_sub)
+    raw_card = sub_state.get("saved_card")
+    saved_card = SavedCardSchema(**raw_card) if isinstance(raw_card, dict) else None
     return UserProfileSchema(
         id=user.id,
         email=user.email,
@@ -293,6 +298,7 @@ def _serialize_user(user: User, sub: Optional[Subscription] = None) -> UserProfi
         has_active_pro=sub_state["has_active_pro"],
         auto_renew=sub_state["auto_renew"],
         provider=sub_state["provider"],
+        saved_card=saved_card,
     )
 
 
@@ -334,7 +340,7 @@ def _build_free_subscription(user_id: str, now: datetime) -> Subscription:
         id=str(uuid.uuid4()),
         user_id=user_id,
         plan="free",
-        status="active",
+        status="none",
         provider="none",
         expires_at=None,
         auto_renew=False,
@@ -784,17 +790,7 @@ async def google_sign_in(
             created_at=now,
             updated_at=now,
         )
-        subscription = Subscription(
-            id=str(uuid.uuid4()),
-            user_id=user.id,
-            plan="free",
-            status="active",
-            provider="none",
-            expires_at=None,
-            auto_renew=False,
-            created_at=now,
-            updated_at=now,
-        )
+        subscription = _build_free_subscription(user.id, now)
         session.add(user)
         session.add(subscription)
 
@@ -929,16 +925,68 @@ async def cancel_subscription(
     if payload.comment is not None:
         clean_comment = _clean_plain_text(payload.comment, max_length=2000)
 
+    user_id = str(current_user.id)
+    user_email = str(current_user.email)
+    user_full_name = str(current_user.full_name or "")
     now = utc_now_naive()
     sub = current_user.subscription
+
+    # Idempotencia: si ya estaba cancelada y sin renovación automática, responder limpiamente sin duplicar
+    if sub is not None:
+        current_status = (sub.status or "").strip().lower()
+        if current_status in {"cancelled", "canceled"} and not bool(sub.auto_renew):
+            if current_status == "canceled":
+                sub.status = "cancelled"
+                sub.updated_at = now
+                await session.commit()
+            latest_fb_id = (
+                await session.execute(
+                    select(SubscriptionFeedback.id)
+                    .where(SubscriptionFeedback.user_id == user_id)
+                    .order_by(SubscriptionFeedback.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            sub_state = compute_subscription_state(sub)
+            raw_card = sub_state.get("saved_card")
+            return CancelSubscriptionResponseSchema(
+                status=sub_state["subscription_status"],
+                plan=sub_state["plan"],
+                provider=sub_state["provider"],
+                auto_renew=sub_state["auto_renew"],
+                expires_at=sub_state["subscription_expires_at"],
+                subscription_status=sub_state["subscription_status"],
+                subscription_expires_at=sub_state["subscription_expires_at"],
+                has_active_pro=sub_state["has_active_pro"],
+                feedback_id=latest_fb_id,
+                already_cancelled=True,
+                saved_card=SavedCardSchema(**raw_card) if isinstance(raw_card, dict) else None,
+                message=(
+                    "Tu suscripción ya fue cancelada anteriormente. No se realizarán más cobros automáticos."
+                ),
+            )
+
+    # Si tiene suscripción recurrente activa en Mercado Pago, cancelar PRIMERO en MP (si falla -> 502)
+    preapproval_id = (
+        (sub.provider_subscription_id or "").strip() if sub is not None else ""
+    )
+    if sub is not None and preapproval_id and bool(sub.auto_renew):
+        await session.rollback()
+        await cancel_mercadopago_preapproval(preapproval_id)
+        sub = (
+            await session.execute(
+                select(Subscription).where(Subscription.user_id == user_id)
+            )
+        ).scalar_one_or_none()
+
     if sub is None:
-        sub = _build_free_subscription(current_user.id, now)
+        sub = _build_free_subscription(user_id, now)
         session.add(sub)
         await session.flush()
 
     feedback = SubscriptionFeedback(
         id=str(uuid.uuid4()),
-        user_id=current_user.id,
+        user_id=user_id,
         plan_at_cancel=sub.plan or "free",
         reason=clean_reason,
         comment=clean_comment,
@@ -946,12 +994,25 @@ async def cancel_subscription(
     )
     session.add(feedback)
 
-    sub.status = "canceled"
+    sub.status = "cancelled"
     sub.auto_renew = False
     sub.updated_at = now
     await session.commit()
 
+    try:
+        await send_subscription_cancelled_email(
+            to_email=user_email,
+            full_name=user_full_name,
+            expires_at=sub.expires_at,
+            reason=clean_reason,
+        )
+    except Exception as exc:
+        logger.warning(
+            f"No se pudo enviar correo de cancelación vía Brevo: {type(exc).__name__}"
+        )
+
     sub_state = compute_subscription_state(sub)
+    raw_card = sub_state.get("saved_card")
     return CancelSubscriptionResponseSchema(
         status=sub_state["subscription_status"],
         plan=sub_state["plan"],
@@ -962,8 +1023,10 @@ async def cancel_subscription(
         subscription_expires_at=sub_state["subscription_expires_at"],
         has_active_pro=sub_state["has_active_pro"],
         feedback_id=feedback.id,
+        already_cancelled=False,
+        saved_card=SavedCardSchema(**raw_card) if isinstance(raw_card, dict) else None,
         message=(
-            "Suscripción cancelada. Conservarás tu acceso Pro hasta la fecha de expiración."
+            "Suscripción cancelada. Conservarás tu acceso Pro hasta la fecha de expiración y no se realizarán más cobros automáticos."
             if sub_state["has_active_pro"]
             else "Suscripción cancelada y retroalimentación registrada."
         ),

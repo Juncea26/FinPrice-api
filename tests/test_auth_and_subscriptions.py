@@ -188,9 +188,10 @@ async def test_register_duplicate_email_and_login_flow(auth_test_env):
     assert user["full_name"] == "Junior O'Connor"
     assert user["preferred_categories"] == ["Televisores", "Laptops"]
     assert user["plan"] == "free"
-    assert user["subscription_status"] == "active"
+    assert user["subscription_status"] == "none"
     assert user["subscription_expires_at"] is None
     assert user["has_active_pro"] is False
+    assert user["saved_card"] is None
 
     # Correo duplicado (case-insensitive) -> 409 Conflict
     dup_res = await client.post(
@@ -237,7 +238,7 @@ async def test_register_duplicate_email_and_login_flow(auth_test_env):
             await s.execute(select(Subscription).where(Subscription.user_id == db_user.id))
         ).scalar_one()
         assert db_sub.plan == "free"
-        assert db_sub.status == "active"
+        assert db_sub.status == "none"
 
 
 @pytest.mark.asyncio
@@ -518,7 +519,7 @@ async def test_cancel_subscription_and_delete_account_pro_vs_free(auth_test_env)
     assert del_false.status_code == 409
     assert del_false.json()["requires_second_confirmation"] is True
 
-    # 3. POST /api/v1/subscriptions/cancel -> guarda feedback y marca canceled / auto_renew=False
+    # 3. POST /api/v1/subscriptions/cancel -> guarda feedback y marca cancelled / auto_renew=False
     cancel_res = await client.post(
         "/api/v1/subscriptions/cancel",
         headers={"Authorization": f"Bearer {pro_token}"},
@@ -529,18 +530,40 @@ async def test_cancel_subscription_and_delete_account_pro_vs_free(auth_test_env)
     )
     assert cancel_res.status_code == 200
     c_data = cancel_res.json()
-    assert c_data["status"] == "canceled"
-    assert c_data["subscription_status"] == "canceled"
+    assert c_data["status"] == "cancelled"
+    assert c_data["subscription_status"] == "cancelled"
     assert c_data["plan"] == "pro"
     assert c_data["auto_renew"] is False
     assert c_data["has_active_pro"] is True  # conserva acceso hasta expires_at
+    assert c_data["already_cancelled"] is False
     assert c_data["expires_at"] == future_exp.isoformat()
     feedback_id = c_data["feedback_id"]
 
+    # /auth/me refleja subscription_status="cancelled" conservando acceso Pro hasta expires_at
+    me_cancelled = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {pro_token}"})
+    assert me_cancelled.status_code == 200
+    assert me_cancelled.json()["subscription_status"] == "cancelled"
+    assert me_cancelled.json()["auto_renew"] is False
+    assert me_cancelled.json()["has_active_pro"] is True
+    assert me_cancelled.json()["plan"] == "pro"
+
+    # Reintento de cancelación -> responde limpiamente sin duplicar feedback
+    cancel_again = await client.post(
+        "/api/v1/subscriptions/cancel",
+        headers={"Authorization": f"Bearer {pro_token}"},
+        json={"reason": "Intento repetido"},
+    )
+    assert cancel_again.status_code == 200
+    assert cancel_again.json()["status"] == "cancelled"
+    assert cancel_again.json()["subscription_status"] == "cancelled"
+    assert cancel_again.json()["already_cancelled"] is True
+
     async with SessionMaker() as s:
-        fb = (
-            await s.execute(select(SubscriptionFeedback).where(SubscriptionFeedback.id == feedback_id))
-        ).scalar_one()
+        all_fbs = (
+            await s.execute(select(SubscriptionFeedback).where(SubscriptionFeedback.user_id == pro_user_id))
+        ).scalars().all()
+        assert len(all_fbs) == 1
+        fb = all_fbs[0]
         assert fb.user_id == pro_user_id
         assert fb.plan_at_cancel == "pro"
         assert fb.reason == "Precio muy elevado"
@@ -1689,3 +1712,92 @@ async def test_register_and_login_rate_limits(auth_test_env):
         json={"email": "reguser1@finprice.pe", "password": "Password123!"},
     )
     assert r_diff_email.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_subscription_emails_brevo_activation_and_cancellation(monkeypatch, caplog):
+    from app.services.email_service import (
+        send_subscription_activated_email,
+        send_subscription_cancelled_email,
+    )
+
+    secret_key = "xkeysib-sub-email-secret-999"
+    monkeypatch.setattr(settings, "BREVO_API_KEY", secret_key)
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", None)
+    monkeypatch.setattr(settings, "BREVO_SENDER_NAME", "FinPrice")
+
+    with caplog.at_level("WARNING"):
+        missing_ok = await send_subscription_activated_email(
+            to_email="sub@finprice.pe",
+            full_name="Sofía",
+            payment_method="card",
+            amount_pen="10.00",
+        )
+    assert missing_ok is False
+    assert secret_key not in caplog.text
+    assert "BREVO_SENDER_EMAIL" in caplog.text
+
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", "no-reply@finprice.pe")
+    sent_payloads = []
+
+    async def fake_brevo_post(self, url, headers=None, json=None, **kwargs):
+        sent_payloads.append({"url": url, "headers": headers, "json": json})
+        return httpx.Response(201, json={"messageId": f"<sub-mail-{len(sent_payloads)}@brevo>"})
+
+    exp_dt = datetime(2027, 1, 15, 17, 30, 0)
+    with patch.object(httpx.AsyncClient, "post", new=fake_brevo_post):
+        act_card_ok = await send_subscription_activated_email(
+            to_email="sofia@finprice.pe",
+            full_name="Sofía",
+            payment_method="card",
+            amount_pen="10.00",
+            expires_at=exp_dt,
+            operation_id="preapp_sofia_001",
+            auto_renew=True,
+            is_renewal=False,
+            card_brand="visa",
+            card_last4="4242",
+        )
+        act_yape_ok = await send_subscription_activated_email(
+            to_email="sofia@finprice.pe",
+            full_name="Sofía",
+            payment_method="yape",
+            amount_pen="10.00",
+            expires_at=exp_dt,
+            operation_id="PAY_YAPE_001",
+            auto_renew=False,
+            is_renewal=False,
+        )
+        cancel_ok = await send_subscription_cancelled_email(
+            to_email="sofia@finprice.pe",
+            full_name="Sofía",
+            expires_at=exp_dt,
+            reason="Cambio de planes",
+        )
+
+    assert act_card_ok is True
+    assert act_yape_ok is True
+    assert cancel_ok is True
+    assert len(sent_payloads) == 3
+
+    for item in sent_payloads:
+        assert item["url"] == BREVO_SMTP_EMAIL_URL
+        assert item["headers"]["api-key"] == secret_key
+        assert item["json"]["to"] == [{"email": "sofia@finprice.pe"}]
+
+    card_html = sent_payloads[0]["json"]["htmlContent"]
+    assert "S/ 10.00" in card_html
+    assert "Tarjeta recurrente mensual" in card_html
+    assert "4242" in card_html
+    assert "preapp_sofia_001" in card_html
+    assert "15/01/2027" in card_html
+
+    yape_html = sent_payloads[1]["json"]["htmlContent"]
+    assert "S/ 10.00" in yape_html
+    assert "Yape (pago único por 30 días)" in yape_html
+    assert "PAY_YAPE_001" in yape_html
+
+    cancel_html = sent_payloads[2]["json"]["htmlContent"]
+    assert "15/01/2027" in cancel_html
+    assert "No se realizarán más cobros automáticos" in cancel_html
+
