@@ -937,6 +937,52 @@ _AUDIFONOS_FORBIDDEN_TERMS: Tuple[str, ...] = (
     "barra de sonido",
     "soundbar",
 )
+_SMARTWATCH_PRIMARY_TERMS: Tuple[str, ...] = (
+    "smartwatch",
+    "smartwatches",
+    "reloj inteligente",
+    "apple watch",
+    "galaxy watch",
+    "galaxy fit",
+    "huawei watch",
+    "redmi watch",
+    "xiaomi watch",
+    "honor watch",
+    "moto watch",
+    "watch fit",
+    "watch gt",
+    "amazfit",
+    "smart band",
+    "smartband",
+    "mi band",
+    "fitbit",
+    "garmin",
+)
+_SMARTWATCH_NON_DEVICE_RE = re.compile(
+    r"\b(?:correa|malla|pulsera|funda|case|mica|cargador|charger|cable|adaptador|soporte|dock|"
+    r"radio\s+reloj|reloj\s+despertador|despertador|de\s+pared|de\s+mesa)\b"
+)
+_SMARTWATCH_CONFLICT_FAMILY_RE = re.compile(
+    r"\b(?:consola|playstation|ps5|ps4|nintendo|xbox|switch|echo\s+(?:spot|show|dot)|alexa)\b"
+)
+_SMARTWATCH_PHONE_EXCLUSION_RE = re.compile(
+    r"\b(?:smartwatch|smartwatches|watch|reloj|relojes|smartband|smart\s+band|mi\s+band|galaxy\s+fit)\b"
+)
+
+
+def _is_smartwatch_device(clean_text: str) -> bool:
+    """Identifica wearables/smartwatches reales excluyendo accesorios y celulares encabezando título."""
+    if not clean_text:
+        return False
+    if _SMARTWATCH_NON_DEVICE_RE.search(clean_text) or _SMARTWATCH_CONFLICT_FAMILY_RE.search(clean_text):
+        return False
+    if clean_text.startswith(("celular ", "smartphone ", "iphone ")):
+        return False
+    if re.search(r"\b(?:para|compatible\s+con)\s+(?:apple\s+watch|galaxy\s+watch|smartwatch|reloj)\b", clean_text):
+        return False
+    return _contains_any_term(clean_text, _SMARTWATCH_PRIMARY_TERMS) or bool(
+        re.search(r"\b(?:watch|reloj|relojes)\b", clean_text)
+    )
 
 
 def _contains_any_term(text: str, terms: Sequence[str]) -> bool:
@@ -1084,6 +1130,7 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
                 "tableta",
                 "ipad",
                 "galaxy tab",
+                "samsung tab",
                 "redmi pad",
                 "xiaomi pad",
                 "matepad",
@@ -1138,15 +1185,22 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
     if not has_acc_lead and (_is_tv_device(clean_text) or _is_video_projector(clean_text)):
         return "televisores"
 
-    # 4. Smartphones (SIEMPRE antes de Audífonos/Smartwatches/Smart Home aunque traiga combo)
-    is_non_phone_wearable_or_audio = _contains_any_term(
-        clean_text,
-        (
-            "galaxy buds", "redmi buds", "galaxy watch", "galaxy fit",
-            "redmi watch", "xiaomi watch", "huawei watch", "apple watch",
-            "airpods", "freebuds", "watch fit", "watch gt",
-        ),
-    ) and not _contains_any_term(clean_text, ("celular", "smartphone"))
+    # 4. Smartwatches y Wearables (SIEMPRE antes de Smartphones para evitar que 'Smartwatch Xiaomi Redmi ...' caiga en Smartphones)
+    if not has_acc_lead and not starts_with_acc_noun and _is_smartwatch_device(clean_text):
+        return "smartwatches"
+
+    # 5. Smartphones (después de Smartwatches; excluye estrictamente watch/reloj/smartband tras limpiar combos)
+    is_non_phone_wearable_or_audio = bool(_SMARTWATCH_PHONE_EXCLUSION_RE.search(clean_text)) or (
+        _contains_any_term(
+            clean_text,
+            (
+                "galaxy buds", "redmi buds", "galaxy watch", "galaxy fit",
+                "redmi watch", "xiaomi watch", "huawei watch", "apple watch",
+                "airpods", "freebuds", "watch fit", "watch gt",
+            ),
+        )
+        and not _contains_any_term(clean_text, ("celular", "smartphone"))
+    )
     if (
         not has_acc_lead
         and not starts_with_acc_noun
@@ -1164,7 +1218,6 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
                     "galaxy m",
                     "galaxy f",
                     "redmi note",
-                    "redmi 1",
                     "redmi a",
                     "redmi c",
                     "poco ",
@@ -1173,6 +1226,7 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
                     "moto edge",
                     "motorola edge",
                     "motorola g",
+                    "motorola e",
                     "motorola razr",
                     "razr",
                     "honor magic",
@@ -1205,8 +1259,9 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
                     "nubia",
                 ),
             )
+            or bool(re.search(r"\bsamsung\s+(?:[asmf]\d{1,3}[a-z]?|z\s*(?:fold|flip))\b", clean_text))
             or (
-                bool(re.search(r"\bredmi\s+(?:\d{1,2}[a-z]?|turbo)\b", clean_text))
+                bool(re.search(r"\bredmi\s+(?:\d{1,2}[a-z]?|turbo)\b(?!\.\d)", clean_text))
                 and not _contains_any_term(clean_text, ("pad", "watch", "buds"))
             )
             or (
@@ -1227,7 +1282,7 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
     ):
         return "celulares"
 
-    # 5. Consolas (excluyendo juegos, mandos y estuches cuando el título base empieza por ellos)
+    # 6. Consolas (excluyendo juegos, mandos y estuches cuando el título base empieza por ellos)
     if not _CONSOLE_NON_HARDWARE_PREFIX_RE.match(clean_text) and _contains_any_term(
         clean_text,
         (
@@ -1245,7 +1300,7 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
     ):
         return "consolas"
 
-    # 6. Monitores (excluye estrictamente proyectores, TVs y soportes/brazos sin monitor principal)
+    # 7. Monitores (excluye estrictamente proyectores, TVs y soportes/brazos sin monitor principal)
     if (
         not has_acc_lead
         and not _is_video_projector(clean_text)
@@ -1254,7 +1309,7 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
     ):
         return "monitores"
 
-    # 7. Impresoras (excluye consumibles/tintas sueltas sin palabra de equipo)
+    # 8. Impresoras (excluye consumibles/tintas sueltas sin palabra de equipo)
     has_printer_noun = _contains_any_term(clean_text, ("impresora", "multifuncional", "escaner"))
     if not has_consumable or has_printer_noun:
         if _contains_any_term(
@@ -1264,7 +1319,7 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
             return "impresoras"
 
     # Nivel 2: Categorías especializadas con reglas negativas de pureza
-    # 8. Smart Home y Domótica (excluye TVs/proyectores; va antes que Audio/Cámaras para Echo Dot y Tapo)
+    # 9. Smart Home y Domótica (excluye TVs/proyectores; va antes que Audio/Cámaras para Echo Dot y Tapo)
     if not has_acc_lead and not _is_tv_device(clean_text) and not _is_video_projector(clean_text):
         has_smart_home_purifier = "purificador" in clean_text and any(
             w in clean_text for w in ("inteligente", "smart", "wifi", "wi fi", "xiaomi", "hepa", "aire")
@@ -1272,33 +1327,9 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
         if has_smart_home_purifier or _contains_any_term(clean_text, _SMART_HOME_TERMS):
             return "smart_home"
 
-    # 9. Audífonos (solo sustantivo principal de audífono/auricular; excluye celular, cargador, funda, cable, parlante)
+    # 10. Audífonos (solo sustantivo principal de audífono/auricular; excluye celular, cargador, funda, cable, parlante)
     if not has_acc_lead and _has_audifonos_keyword(clean_text):
         return "audifonos"
-
-    # 10. Smartwatches y Wearables
-    if not has_acc_lead and _contains_any_term(
-        clean_text,
-        (
-            "smartwatch",
-            "smartwatches",
-            "reloj inteligente",
-            "apple watch",
-            "galaxy watch",
-            "galaxy fit",
-            "huawei watch",
-            "redmi watch",
-            "xiaomi watch",
-            "honor watch",
-            "amazfit",
-            "smart band",
-            "smartband",
-            "mi band",
-            "fitbit",
-            "garmin",
-        ),
-    ):
-        return "smartwatches"
 
     # 11. Cámaras, Drones y Gimbals (excluye webcams y cámaras Wi-Fi/IP de seguridad)
     if (
@@ -1542,6 +1573,8 @@ def is_valid_product_for_category(title: str, category: str, url: str = "") -> b
         if _is_standalone_charger(clean) or _is_gimbal_stabilizer(clean):
             return False
         if clean.startswith(_ACCESSORY_LEAD_PREFIXES):
+            return False
+        if _SMARTWATCH_PHONE_EXCLUSION_RE.search(clean):
             return False
         return True
 

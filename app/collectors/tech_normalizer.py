@@ -29,6 +29,9 @@ VALID_STORAGE_NUMS_GB: Set[int] = {
     32, 64, 128, 256, 480, 500, 512, 960, 1000, 1024, 2000, 2048, 4000, 4096, 6000, 6144, 8000, 8192
 }
 VALID_RAM_NUMS_GB: Set[int] = {2, 3, 4, 6, 8, 12, 16, 18, 24, 32, 36, 48, 64, 96, 128}
+_COMPACT_RAM_VALUES: Set[int] = {2, 3, 4, 6, 8, 12, 16, 24, 32}
+_COMPACT_STORAGE_GB_VALUES: Set[int] = {32, 64, 128, 256, 512, 1024, 2048}
+_COMPACT_STORAGE_TB_VALUES: Set[int] = {1, 2}
 STANDARD_STORAGE_TOKENS: Set[str] = {
     "32gb",
     "64gb",
@@ -448,9 +451,9 @@ def _strip_gpu_vram_tokens(text: str) -> str:
 def normalize_memory_and_storage(text: str) -> str:
     """
     Unifica notaciones de RAM y almacenamiento:
-    - '12 GB' -> '12gb', '512 GB' -> '512gb', '1 TB' -> '1tb'
-    - '12/512GB', '12+512 GB', '12Gb Ram + 512Gb Rom' -> '12gb 512gb'
-    - '16/1TB', '16+1 TB' -> '16gb 1tb'
+    - '12 GB' -> '12gb', '512 GB' -> '512gb', '1 TB' / '1T' / '1 Tera' -> '1tb'
+    - '4+128Gb', '8+256GB', '4GB + 128GB', '12/512GB' -> '4gb 128gb', '8gb 256gb', '12gb 512gb'
+    - '12+1TB', '16+1T', '16+1 Tera' -> '12gb 1tb', '16gb 1tb'
     - '256SSD', '512SSD', '1TBSSD' -> '256gb ssd', '512gb ssd', '1tb ssd'
     - '8RAM', '16RAM', '8G RAM 256G ROM' -> '8gb ram', '16gb ram', '8gb ram 256gb rom'
     """
@@ -464,44 +467,66 @@ def normalize_memory_and_storage(text: str) -> str:
         "realme", "reno", "find",
     }
 
-    def _should_skip_model_plus(prefix_start: int, src: str, ram_val: int, has_ram_unit: bool, sep_tok: str) -> bool:
+    def _should_skip_model_plus(
+        prefix_start: int,
+        sep_start: int,
+        src: str,
+        ram_val: int,
+        has_ram_unit: bool,
+        sep_tok: str,
+    ) -> bool:
         if ram_val not in VALID_RAM_NUMS_GB:
             return True
         if sep_tok == "+" and not has_ram_unit:
+            has_space_after_plus = (sep_start + 1 < len(src)) and src[sep_start + 1].isspace()
             prev_words = src[:prefix_start].rstrip().split()
-            if prev_words and prev_words[-1] in _model_prefix_before_plus:
+            if has_space_after_plus and prev_words and prev_words[-1] in _model_prefix_before_plus:
                 return True
         return False
 
-    # 1. Combos RAM/Storage con '+', '/' o '-' antes de expandir '+' a 'plus'
+    # 1a. Combos compactos RAM + TB/T/Tera ('12+1TB', '16+1T', '16+1 Tera', '16GB + 1 Tera', '12/2TB')
+    def _repl_ram_tb(m: re.Match[str], src: str) -> str:
+        ram_val = int(m.group(1))
+        has_unit = bool((m.group(2) or "").strip())
+        sep_tok = m.group(3)
+        tb_val = int(m.group(4))
+        unit_raw = (m.group(5) or "").lower()
+        if _should_skip_model_plus(m.start(), m.start(3), src, ram_val, has_unit, sep_tok):
+            return m.group(0)
+        if tb_val not in _COMPACT_STORAGE_TB_VALUES and unit_raw != "tb":
+            return m.group(0)
+        return f" {ram_val}gb {tb_val}tb "
+
+    out = re.sub(
+        r"\b(\d{1,2})\s*((?:gb|g)?(?:\s*ram)?)\s*([+/])\s*(\d)\s*(tb|teras?|terabytes?|t)(?:\s*(?:rom|ufs))?\b",
+        lambda m, _src=out: _repl_ram_tb(m, _src),
+        out,
+    )
+
+    # 1b. Combos compactos RAM + GB/TB ('4+128Gb', '8+256GB', '4GB + 128GB', '12/512GB')
     def _repl_ram_stor(m: re.Match[str], src: str) -> str:
         ram_val = int(m.group(1))
         has_unit = bool((m.group(2) or "").strip())
         sep_tok = m.group(3)
-        if _should_skip_model_plus(m.start(), src, ram_val, has_unit, sep_tok):
+        stor_val = int(m.group(4))
+        unit_raw = (m.group(5) or "").lower()
+        if _should_skip_model_plus(m.start(), m.start(3), src, ram_val, has_unit, sep_tok):
             return m.group(0)
-        unit_s = "tb" if "tb" in m.group(5) else "gb"
-        return f" {ram_val}gb {m.group(4)}{unit_s} "
+        if sep_tok == "+" and unit_raw in {"gb", "g"} and stor_val not in VALID_STORAGE_NUMS_GB:
+            return m.group(0)
+        unit_s = "tb" if "tb" in unit_raw else "gb"
+        return f" {ram_val}gb {stor_val}{unit_s} "
 
     out = re.sub(
-        r"\b(\d{1,2})\s*((?:gb|g)?(?:\s*ram)?)\s*([+/])\s*(\d{2,4})\s*(gb|g|tb)(?:\s*(?:rom|ssd|ufs))?\b",
+        r"\b(\d{1,2})\s*((?:gb|g)?(?:\s*ram)?)\s*([+/])\s*(\d{2,4})\s*(gb|g|tb)(?:\s*(?:rom|ufs))?\b",
         lambda m, _src=out: _repl_ram_stor(m, _src),
-        out,
-    )
-    out = re.sub(
-        r"\b(\d{1,2})\s*((?:gb|g)?(?:\s*ram)?)\s*([+/])\s*(\d)\s*(tb)(?:\s*(?:rom|ssd))?\b",
-        lambda m, _src=out: (
-            m.group(0)
-            if _should_skip_model_plus(m.start(), _src, int(m.group(1)), bool((m.group(2) or "").strip()), m.group(3))
-            else f" {int(m.group(1))}gb {m.group(4)}tb "
-        ),
         out,
     )
     out = re.sub(
         r"\b(2|3|4|6|8|12|16|24|32)\s*([+/])\s*(32|64|128|256|512|1024|2048)\b",
         lambda m, _src=out: (
             m.group(0)
-            if _should_skip_model_plus(m.start(), _src, int(m.group(1)), False, m.group(2))
+            if _should_skip_model_plus(m.start(), m.start(2), _src, int(m.group(1)), False, m.group(2))
             else f" {m.group(1)}gb {m.group(3)}gb "
         ),
         out,
@@ -512,7 +537,17 @@ def normalize_memory_and_storage(text: str) -> str:
         out,
     )
 
-    # 2. Notación compacta SSD y RAM ('256SSD', '1TBSSD', '8RAM', '16RAM', '8G RAM 256G ROM')
+    # 2. Notación compacta SSD, Tera/T y RAM ('256SSD', '1TBSSD', '1 Tera', '1T', '8RAM', '8G RAM 256G ROM')
+    out = re.sub(
+        r"\b([1248])\s*(?:teras?|terabytes?)\b",
+        r"\1tb",
+        out,
+    )
+    out = re.sub(
+        r"(?<![a-z0-9\-])([12])t(?![a-z0-9\-])",
+        r"\1tb",
+        out,
+    )
     out = re.sub(
         r"\b(32|64|128|256|480|500|512|960|1000|1024|2048)\s*(?:gb|g)?\s*ssd\b",
         r"\1gb ssd",
@@ -525,13 +560,13 @@ def normalize_memory_and_storage(text: str) -> str:
         out,
     )
     out = re.sub(
-        r"\b(2|3|4|6|8|12|16|24|32|64|128|256|512|1024)\s*g\b(?=\s*(?:ram|rom|ssd|blue|black|green|white|gray|gris|negro|azul|plata)\b)",
+        r"\b(2|3|4|6|8|12|16|24|32|64|128|256|512|1024|2048)\s*g\b(?=\s*(?:ram|rom|ssd|blue|black|green|white|gray|gris|negro|azul|plata)\b)",
         r"\1gb",
         out,
     )
     # Capacidades estándar abreviadas como '/8G' o '512G' sin confundir '4G'/'5G' móviles
     out = re.sub(
-        r"\b(8|12|16|24|32|64|128|256|512|1024)g\b",
+        r"\b(8|12|16|24|32|64|128|256|512|1024|2048)g\b",
         r"\1gb",
         out,
     )
@@ -547,7 +582,7 @@ def normalize_memory_and_storage(text: str) -> str:
 
 _PLUS_SECONDARY_ITEMS_PATTERN = (
     r"buds|freebuds|airpods|aud[ií]fonos?|auriculares?|earbuds|headset|headphone|"
-    r"watch|smartwatch|reloj|band|smartband|mochila|malet[ií]n|mouse|rat[oó]n|"
+    r"watch|smartwatch|reloj|band|smartband|galaxy\s*fit|mochila|malet[ií]n|mouse|rat[oó]n|"
     r"teclado|keyboard|parlante|altavoz|bocina|soundbar|cargador|charger|"
     r"funda|case|carcasa|estuche|cover|folio|book\s*cover|mica|protector|"
     r"l[aá]piz|pencil|pen|stylus|impresora|power\s*bank|powerbank|bater[ií]a|"
@@ -737,6 +772,47 @@ _STORAGE_TB_EQUIV: Dict[str, str] = {
     "8000gb": "8tb",
     "8192gb": "8tb",
 }
+
+
+def storage_token_to_gb(token: str) -> Optional[int]:
+    """Convierte un token normalizado de capacidad ('128gb', '1tb', '1t', '1 tera', '2tb') a GB enteros."""
+    if not token:
+        return None
+    low = strip_accents_lower(str(token)).strip()
+    m_tb = re.fullmatch(r"(\d{1,2})\s*(?:tb|teras?|terabytes?|t)", low)
+    if m_tb:
+        return int(m_tb.group(1)) * 1024
+    m_gb = re.fullmatch(r"(\d{1,4})\s*(?:gb|g)", low)
+    if m_gb:
+        return int(m_gb.group(1))
+    return None
+
+
+def extract_compact_ram_storage(text: str) -> Tuple[Optional[int], Optional[int]]:
+    """
+    Extrae `(ram_gb, storage_gb)` de patrones compactos ('4+128Gb', '8+256GB', '4GB + 128GB',
+    '12+1TB', '16+1T', '16GB 1 Tera') sin confundir '+' con sufijo de modelo ni combo.
+    """
+    if not text:
+        return (None, None)
+    norm_mem = normalize_memory_and_storage(text)
+    ram_gb: Optional[int] = None
+    storage_gb: Optional[int] = None
+
+    for m_tok in re.findall(r"\b(\d{1,4}(?:gb|tb))\b", norm_mem):
+        gb_val = storage_token_to_gb(m_tok)
+        if gb_val is None:
+            continue
+        if (m_tok.endswith("tb") or gb_val in _COMPACT_STORAGE_GB_VALUES or gb_val in VALID_STORAGE_NUMS_GB) and gb_val >= 32:
+            if gb_val == 32 and "ram" in norm_mem and ram_gb is None and re.search(r"\b32gb\s*ram\b", norm_mem):
+                ram_gb = 32
+                continue
+            if storage_gb is None:
+                storage_gb = gb_val
+        elif gb_val in _COMPACT_RAM_VALUES and ram_gb is None:
+            ram_gb = gb_val
+
+    return (ram_gb, storage_gb)
 
 
 def extract_storage_tokens(normalized_text: str, allow_small_external: bool = False) -> Set[str]:
@@ -1141,9 +1217,9 @@ _LABELED_RAM_RE = re.compile(
 _LABELED_STORAGE_RE = re.compile(
     r"(?:"
     r"\b(?:memoria\s+interna|almacenamiento(?:\s+interno)?|capacidad(?:\s+de\s+almacenamiento|\s+interna)?|"
-    r"disco(?:\s+(?:duro|solido))?|ssd|rom|storage|capacidad\s+total)\s*[:=\-]?\s*(\d{1,4})\s*(gb|tb)\b"
+    r"disco(?:\s+(?:duro|solido))?|ssd|rom|storage|capacidad\s+total)\s*[:=\-]?\s*(\d{1,4})\s*(gb|tb|teras?|terabytes?|t)\b"
     r"|"
-    r"\b(\d{1,4})\s*(gb|tb)\s*(?:ssd|rom|nvme|ufs|emmc|almacenamiento|memoria\s+interna)\b"
+    r"\b(\d{1,4})\s*(gb|tb|teras?|terabytes?)\s*(?:ssd|rom|nvme|ufs|emmc|almacenamiento|memoria\s+interna)\b"
     r")",
     flags=re.IGNORECASE,
 )
@@ -1211,6 +1287,8 @@ def extract_storage_tokens_from_specs(specs_text: Optional[Any]) -> Set[str]:
         unit_s = (m.group(2) or m.group(4) or "").lower()
         if not num_s or not unit_s:
             continue
+        if unit_s in {"t", "tera", "teras", "terabyte", "terabytes"}:
+            unit_s = "tb"
         found.update(extract_storage_tokens(f"{int(num_s)}{unit_s}"))
     return found
 
@@ -1266,6 +1344,8 @@ def extract_specs_storage_and_ram(
             num_s = m.group(1) or m.group(3)
             unit_s = (m.group(2) or m.group(4) or "").lower()
             if num_s and unit_s:
+                if unit_s in {"t", "tera", "teras", "terabyte", "terabytes"}:
+                    unit_s = "tb"
                 tok = f"{int(num_s)}{unit_s}"
                 spec_stors.update(extract_storage_tokens(tok))
             return " "
@@ -1380,6 +1460,18 @@ def evaluate_strict_guardrails(
             # Si el título existe y declara otro modificador (ej. iPad Air 11 vs iPad 11, S26 Ultra vs S26, Tab A11+ vs Tab A11)
             # o si la URL lo declara y corresponde a sub-modelo intruso -> rechazar
             if in_cand_title or in_cand_url:
+                return False
+
+    # 2b. Sub-líneas reales distintas (nunca mezclar Xiaomi 14 con Xiaomi Redmi 14, ni POCO / Honor Magic)
+    if scraped_title:
+        for sub_tok in ("redmi", "poco", "magic"):
+            in_c_sub = _word_in_text(sub_tok, canon_norm)
+            in_k_sub = _word_in_text(sub_tok, cand_title_norm)
+            if in_c_sub != in_k_sub:
+                if sub_tok == "redmi" and (_word_in_text("note", canon_norm) and _word_in_text("note", cand_title_norm)):
+                    continue
+                if sub_tok == "redmi" and (_word_in_text("pad", canon_norm) and _word_in_text("pad", cand_title_norm)):
+                    continue
                 return False
 
     # 3. Almacenamiento y RAM
@@ -2627,7 +2719,39 @@ def _extract_storage_medium(raw_text: str, category: str) -> Dict[str, Optional[
     return {"medium": medium, "interface": interface}
 
 
-def _preprocess_canonical_text(raw_text: str, category: str = "") -> str:
+def _normalize_optional_subbrand_prefixes(
+    text: str,
+    brand: str = "",
+    category: str = "",
+) -> str:
+    """
+    Normaliza prefijos sub-marca opcionales por fabricante sin eliminar líneas de producto reales:
+    - Motorola: prefijo 'Moto' opcional antes de series G/E/Edge/Razr (preservando 'Moto G 5G').
+    - Samsung: prefijo 'Galaxy' opcional antes de series A/S/M/Z/Tab (conservando Galaxy Watch/Buds/Fit).
+    Nunca elimina sub-líneas distintas como Xiaomi Redmi/POCO u Honor Magic.
+    """
+    out = text
+    if not out:
+        return ""
+    brand_low = strip_accents_lower(brand or "").strip()
+
+    if brand_low == "motorola" or (not brand_low and re.search(r"\b(?:motorola|moto)\b", out)):
+        out = re.sub(r"\b(?:moto\s+)?([ge])\s+(?!(?:4|5)g\b)(\d{1,3}[a-z]?)\b", r"\1\2", out)
+        out = re.sub(r"\bmoto\s+(?=(?:[ge]\d{1,3}|edge|razr)\b)", "", out)
+
+    if brand_low == "samsung" or (not brand_low and re.search(r"\b(?:samsung|galaxy)\b", out)):
+        out = re.sub(r"\bgalaxy\s+([asmf])[\s\-]+(\d{1,3}[a-z]?)\b", r"\1\2", out)
+        out = re.sub(r"\bsamsung\s+([asmf])[\s\-]+(\d{1,3}[a-z]?)\b", r"samsung \1\2", out)
+        out = re.sub(
+            r"\bgalaxy\s+(?=(?:[asmf]\d{1,3}[a-z]?|z(?:\s*(?:fold|flip|\d))|tab)\b)",
+            "",
+            out,
+        )
+
+    return out
+
+
+def _preprocess_canonical_text(raw_text: str, category: str = "", brand: str = "") -> str:
     """Pre-normaliza unidades, abreviaturas y generaciones manteniendo tokens distintivos por categoría."""
     out = strip_accents_lower(raw_text or "")
     cat_low = strip_accents_lower(category or "").strip()
@@ -2653,6 +2777,9 @@ def _preprocess_canonical_text(raw_text: str, category: str = "") -> str:
     out = re.sub(r"\bsrs[\s\-]*([a-z]+\d+[a-z0-9]*)\b", r"srs\1", out)
     out = re.sub(r"\btp[\s\-]*link\b", "tplink", out)
 
+    # Normalizar prefijos sub-marca opcionales ('Motorola Moto G67' -> 'Motorola G67', 'Samsung Galaxy A55' -> 'Samsung A55')
+    out = _normalize_optional_subbrand_prefixes(out, brand=brand, category=cat_low)
+
     # Limpiar ruido comercial común que fragmenta firmas idénticas entre tiendas
     out = re.sub(
         r"\b(?:hp\s+app|sistema\s+continuo|todo[\s\-]+en[\s\-]+uno|all[\s\-]+in[\s\-]+one|a\s+color|"
@@ -2677,9 +2804,7 @@ def _preprocess_canonical_text(raw_text: str, category: str = "") -> str:
     elif cat_low == "celulares":
         out = re.sub(r"\b\d{2,3}\s*mp\b", " ", out)
         out = re.sub(r"\b[567]\.\d{1,2}\s*(?:\"|''|pulgadas|pulg|inch|inches)?\b", " ", out)
-        out = re.sub(r"\bgalaxy\s+([aszmf])[\s\-]+(\d{1,2})\b", r"galaxy \1\2", out)
         out = re.sub(r"\breno\s*(\d{1,2})\b", r"reno \1", out)
-        out = re.sub(r"\bmotorola\s+moto\b", "motorola", out)
         out = re.sub(r"\bxiaomi\s+note\s+(1[4-9])\b", r"xiaomi redmi note \1", out)
     elif cat_low == "tablets":
         out = re.sub(r"\bsamsung\s+(?:tablet\s+)?(?:galaxy\s+)?tab\s+", "samsung tab ", out)
@@ -2760,7 +2885,7 @@ def build_canonical_product_signature(
     resolved_brand = normalize_brand(brand, raw_clean or (title or ""))
     brand_tok_raw = strip_accents_lower(resolved_brand).replace("-", "").strip()
 
-    pre = _preprocess_canonical_text(raw_clean, category=cat_low)
+    pre = _preprocess_canonical_text(raw_clean, category=cat_low, brand=resolved_brand)
     pre = strip_color_tokens(normalize_memory_and_storage(pre))
     expanded = expand_retail_abbreviations(pre)
 
@@ -2770,7 +2895,7 @@ def build_canonical_product_signature(
     if not expanded and url:
         path_txt = re.sub(r"\.(html?|php|aspx?)\b", " ", urlparse(url).path or "", flags=re.I)
         path_txt = strip_url_bundle_tail(normalize_tech_text(path_txt, expand_abbrevs=True, strip_colors=True))
-        expanded = _preprocess_canonical_text(path_txt, category=cat_low)
+        expanded = _preprocess_canonical_text(path_txt, category=cat_low, brand=resolved_brand)
 
     cat_filler = _CATEGORY_SIGNATURE_FILLER_TOKENS.get(cat_low, set())
     if not cat_filler:
@@ -3070,6 +3195,9 @@ def extract_variant_profile(
     is_2in1 = bool(re.search(r"\b(?:2\s+en\s+1|x360)\b", norm_text)) if cat_low == "laptops" else False
     is_oled_laptop = bool(re.search(r"\bp?oled\b", norm_text)) if cat_low == "laptops" else False
     model_shapes = _extract_expanded_model_shapes(sig.split(), brand_words)
+    sublines = {tok for tok in ("redmi", "poco", "magic") if _word_in_text(tok, sig)}
+    stor_gb_vals = sorted({v for v in (storage_token_to_gb(s) for s in storages) if v is not None})
+    ram_gb_vals = sorted({v for v in (storage_token_to_gb(r) for r in rams) if v is not None})
 
     return {
         "category": cat_low,
@@ -3077,7 +3205,10 @@ def extract_variant_profile(
         "signature": sig,
         "storages": storages,
         "rams": rams,
+        "storage_gb": stor_gb_vals[0] if len(stor_gb_vals) == 1 else None,
+        "ram_gb": ram_gb_vals[0] if len(ram_gb_vals) == 1 else None,
         "modifiers": modifiers,
+        "sublines": sublines,
         "has_anc": has_anc,
         "wired_audio": wired_audio,
         "audio_form": audio_form,
@@ -3123,8 +3254,10 @@ def are_listings_variant_compatible(prof_a: Dict[str, Any], prof_b: Dict[str, An
     if brand_a and brand_b and brand_a != brand_b:
         return False
 
-    # 1. Modificadores estrictos de gama/edición (Pro, Plus, Ultra, Air, FE, Lite, Max, Mini, etc.)
+    # 1. Modificadores estrictos de gama/edición (Pro, Plus, Ultra, Air, FE, Lite, Max, Mini, etc.) y sub-líneas reales (Redmi, POCO, Magic)
     if prof_a.get("modifiers") != prof_b.get("modifiers"):
+        return False
+    if prof_a.get("sublines", set()) != prof_b.get("sublines", set()):
         return False
 
     # 2. Pack multi-unidad vs unidad simple
@@ -3417,15 +3550,15 @@ _STRICT_EXPLICIT_PC_COOLER_RE = re.compile(
 
 _STRICT_TECH_WHITELIST_RE = re.compile(
     r"\b(?:"
-    r"celular|smartphone|iphone|galaxy\s+(?:s|a|z|m|f|note|tab|buds|watch)\w*|redmi|xiaomi|poco|motorola|honor|realme|oppo|vivo|oneplus|pixel\s+\d|"
+    r"celular|smartphone|iphone|galaxy\s+(?:s|a|z|m|f|note|tab|buds|watch|fit)\w*|samsung\s+(?:[asmf]\d{1,3}[a-z]?|z\s*(?:fold|flip|\d+)|tab\s+[asm]?\d{1,2})\w*|redmi|xiaomi|poco|motorola|moto\s+(?:[ge]\d+|edge|razr|watch|buds)\w*|honor|realme|oppo|vivo|oneplus|pixel\s+\d|"
     r"laptop|notebook|macbook|ultrabook|chromebook|vivobook|zenbook|ideapad|thinkpad|legion|loq|victus|pavilion|omen|inspiron|latitude|xps|nitro|predator|aspire|tuf|rog|"
-    r"tablet|tableta|ipad|matepad|redmi\s+pad|lenovo\s+tab|xiaomi\s+pad|galaxy\s+tab|"
+    r"tablet|tableta|ipad|matepad|redmi\s+pad|lenovo\s+tab|xiaomi\s+pad|galaxy\s+tab|samsung\s+tab|"
     r"televisor|smart\s+tv|\btv\b|qled|oled|qned|nanocell|mini[\s\-]?led|crystal\s+uhd|"
     r"impresora|multifuncional|ecotank|smart\s+tank|pixma|laserjet|deskjet|ink\s+tank|neverstop|"
     r"consola|playstation|ps5|ps4|xbox|nintendo\s+switch|switch\s+(?:2|oled|lite)|steam\s+deck|rog\s+ally|legion\s+go|dualsense|dualshock|joy[\s\-]?con|mando\s+(?:ps5|xbox|switch|gamer|inalambrico)|"
     r"monitor|ultragear|odyssey|zenscreen|proart|proyector|projector|videoproyector|"
     r"audifono|audifonos|auricular|auriculares|airpods|freebuds|earbuds|earphone|headphone|headset|wh[\s\-]?\d{3,4}\w*|wf[\s\-]?\d{3,4}\w*|"
-    r"smartwatch|reloj\s+inteligente|apple\s+watch|watch\s+fit|watch\s+gt|garmin|amazfit|mi\s+band|smart\s+band|fitbit|"
+    r"smartwatch|reloj\s+inteligente|apple\s+watch|redmi\s+watch|xiaomi\s+watch|huawei\s+watch|honor\s+watch|moto\s+watch|watch\s+fit|watch\s+gt|watch\s+\d+|garmin|amazfit|mi\s+band|smart\s*band|fitbit|"
     r"parlante|parlantes|soundbar|barra\s+de\s+sonido|minicomponente|torre\s+de\s+sonido|subwoofer|tornamesa|microfono|speaker|altavoz|bocina|"
     r"camara|gopro|instax|osmo|dron|drone|dji|webcam|camara\s+web|lente|gimbal|"
     r"disco\s+(?:duro|externo|solido)|estado\s+solido|ssd|hdd|nvme|memoria\s+usb|pendrive|flash\s+drive|micro\s*sd|sdxc|sdhc|tarjeta\s+de\s+memoria|"
@@ -3668,7 +3801,7 @@ def build_model_core_key(
     if not brand_low:
         return None
 
-    pre = _preprocess_canonical_text(clean_title, category=cat_low)
+    pre = _preprocess_canonical_text(clean_title, category=cat_low, brand=resolved_brand)
     norm_text = normalize_tech_text(pre, expand_abbrevs=True, strip_colors=True)
     sig = build_canonical_product_signature(clean_title, resolved_brand, url, cat_low)
     if not sig:
@@ -3737,7 +3870,7 @@ def build_structured_match_key(
     if not brand_low:
         return None
 
-    pre = _preprocess_canonical_text(clean_title, category=cat_low)
+    pre = _preprocess_canonical_text(clean_title, category=cat_low, brand=resolved_brand)
     norm_text = normalize_tech_text(pre, expand_abbrevs=True, strip_colors=True)
     sig = build_canonical_product_signature(clean_title, resolved_brand, url, cat_low)
 

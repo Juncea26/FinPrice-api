@@ -1092,11 +1092,43 @@ def _offer_preference_sort_key(
     )
 
 
+async def _deduplicate_existing_store_offers(
+    session: AsyncSession,
+    offers: Sequence[StoreOfferEntity],
+    *,
+    dry_run: bool = False,
+) -> Dict[str, StoreOfferEntity]:
+    """Garantiza como máximo 1 StoreOfferEntity por `store_id`, conservando la oferta activa más barata."""
+    by_store: Dict[str, StoreOfferEntity] = {}
+    for off in list(offers or []):
+        s_key = str(getattr(off, "store_id", "") or "").strip().lower()
+        if not s_key:
+            continue
+        prev = by_store.get(s_key)
+        if prev is None:
+            by_store[s_key] = off
+            continue
+        prev_p = float(prev.price or 0.0)
+        cur_p = float(off.price or 0.0)
+        if cur_p > 0.0 and (prev_p <= 0.0 or cur_p < prev_p):
+            if not dry_run:
+                await session.delete(prev)
+            by_store[s_key] = off
+        elif not dry_run:
+            await session.delete(off)
+    return by_store
+
+
 def _consolidate_cluster_offers(members: Sequence[_EnrichedListing]) -> List[_EnrichedListing]:
-    """Consolida como máximo 1 oferta activa por tienda manteniendo el registro más fresco y de menor precio 1P."""
+    """Consolida como máximo 1 oferta activa en stock por tienda manteniendo el registro más fresco y más barato."""
     by_store: Dict[str, List[_EnrichedListing]] = {}
     for m in members:
-        by_store.setdefault(m.store, []).append(m)
+        if float(getattr(m, "price", 0.0) or 0.0) <= 0.0:
+            continue
+        store_key = str(m.store or "").strip().lower()
+        if not store_key:
+            continue
+        by_store.setdefault(store_key, []).append(m)
 
     consolidated: List[_EnrichedListing] = []
     for store_items in by_store.values():
@@ -1453,9 +1485,11 @@ async def promote_store_listings(
 
     for prod_id, paired_list in matched_by_base_prod.items():
         base_prod = products_by_id[prod_id]
-        existing_offers_map: Dict[str, StoreOfferEntity] = {
-            off.store_id.lower(): off for off in (base_prod.store_offers or [])
-        }
+        existing_offers_map = await _deduplicate_existing_store_offers(
+            session,
+            list(base_prod.store_offers or []),
+            dry_run=dry_run,
+        )
         existing_offers_by_name: Dict[str, StoreOfferEntity] = {
             str(off.store_name or "").strip().lower(): off
             for off in (base_prod.store_offers or [])
@@ -1781,14 +1815,19 @@ async def promote_store_listings(
             existing_prod.is_historical_min = is_hist_min
             existing_prod.updated_at = now_dt
 
-            existing_offs = {o.store_id.lower(): o for o in (existing_prod.store_offers or [])}
-            target_stores_set = {off.store for off in consolidated_offers}
+            existing_offs = await _deduplicate_existing_store_offers(
+                session,
+                list(existing_prod.store_offers or []),
+                dry_run=False,
+            )
+            target_stores_set = {str(off.store or "").strip().lower() for off in consolidated_offers}
             for s_id_old, old_off in list(existing_offs.items()):
                 if s_id_old not in target_stores_set:
                     await session.delete(old_off)
 
             for idx_o, off in enumerate(consolidated_offers):
-                cur_off = existing_offs.get(off.store)
+                off_store_key = str(off.store or "").strip().lower()
+                cur_off = existing_offs.get(off_store_key)
                 if cur_off is not None:
                     cur_off.store_name = off.store_name[:100]
                     cur_off.price = off.price

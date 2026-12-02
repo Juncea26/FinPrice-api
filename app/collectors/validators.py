@@ -139,7 +139,7 @@ STRICT_REVERSE_TIER_TOKENS: Tuple[str, ...] = (
 )
 
 # Capacidades de almacenamiento estándar
-STORAGE_TOKENS_SET = {"64gb", "128gb", "256gb", "512gb", "1024gb", "1tb", "2tb"}
+STORAGE_TOKENS_SET = {"64gb", "128gb", "256gb", "512gb", "1024gb", "2048gb", "1tb", "2tb"}
 
 # Prioridad de tiendas para selección de imagen oficial de alta resolución
 IMAGE_STORE_PRIORITY: Tuple[str, ...] = (
@@ -271,7 +271,12 @@ def extract_critical_model_tokens(canonical_title: str) -> Tuple[List[str], Opti
     all_mem_tokens = re.findall(r"\b(\d+(?:gb|tb))\b", norm)
     for mem_tok in all_mem_tokens:
         if (mem_tok in STORAGE_TOKENS_SET or mem_tok.endswith("tb")) and storage_match is None:
-            storage_match = "1tb" if mem_tok == "1024gb" else mem_tok
+            if mem_tok == "1024gb":
+                storage_match = "1tb"
+            elif mem_tok == "2048gb":
+                storage_match = "2tb"
+            else:
+                storage_match = mem_tok
         elif mem_tok not in STORAGE_TOKENS_SET and ram_match is None:
             ram_match = mem_tok
 
@@ -479,6 +484,19 @@ def validate_product_identity(
                     found_token = True
                 if not found_token and token == "galaxy" and ("sm a" in scraped_url_norm or "sm s" in scraped_url_norm or "sm x" in scraped_url_norm):
                     found_token = True
+            if (
+                not found_token
+                and token == "galaxy"
+                and _has_whole_word("samsung", f"{primary_target} {normalized_specs_text} {scraped_url_norm}")
+                and bool(
+                    re.search(
+                        r"\b(?:[asmfz]\s*\d{1,3}[a-z]?|z\s*(?:fold|flip|\d)|fold\s*\d?|flip\s*\d?|tab\s+[asmf]?\d{1,2})\b",
+                        f"{primary_target} {scraped_url_norm}",
+                    )
+                )
+                and not any(_has_whole_word(w, canonical_norm) for w in ("watch", "buds", "fit", "ring"))
+            ):
+                found_token = True
         if not found_token:
             logger.debug(
                 f"[IDENTITY_MISMATCH] Oferta descartada en {store_id}: "
@@ -534,7 +552,12 @@ def validate_product_identity(
     spec_stors, spec_rams = extract_specs_storage_and_ram(tech_specs, raw_specs_text)
     req_stor_set: set[str] = set()
     if required_storage:
-        req_stor_set = {"1024gb", "1tb"} if required_storage in {"1024gb", "1tb"} else {required_storage}
+        if required_storage in {"1024gb", "1tb"}:
+            req_stor_set = {"1024gb", "1tb"}
+        elif required_storage in {"2048gb", "2tb"}:
+            req_stor_set = {"2048gb", "2tb"}
+        else:
+            req_stor_set = {required_storage}
         title_storages = {
             m for m in re.findall(r"\b(\d+(?:gb|tb))\b", scraped_title_norm) if m in STORAGE_TOKENS_SET
         }

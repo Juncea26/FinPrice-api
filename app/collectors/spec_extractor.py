@@ -307,9 +307,12 @@ def normalize_storage(raw_val: str) -> Optional[str]:
     if not raw_val:
         return None
     text = str(raw_val).upper()
-    tb_match = re.search(r"\b(\d{1,2})\s*TB\b", text)
+    tb_match = re.search(
+        r"\b(\d{1,2})\s*(?:TB|TERAS?|TERABYTES?)\b|(?<![A-Z0-9\-])([12])T(?![A-Z0-9\-])",
+        text,
+    )
     if tb_match:
-        return f"{int(tb_match.group(1))} TB"
+        return f"{int(tb_match.group(1) or tb_match.group(2))} TB"
 
     gb_matches = re.findall(r"\b(\d{2,4})\s*GB\b", text)
     for m in gb_matches:
@@ -317,12 +320,18 @@ def normalize_storage(raw_val: str) -> Optional[str]:
         if num in VALID_STORAGE_GB:
             if num == 1024:
                 return "1 TB"
+            if num == 2048:
+                return "2 TB"
             return f"{num} GB"
 
     bare = re.match(r"^\s*(\d{2,4})\s*$", text)
     if bare and int(bare.group(1)) in VALID_STORAGE_GB:
         val = int(bare.group(1))
-        return "1 TB" if val == 1024 else f"{val} GB"
+        if val == 1024:
+            return "1 TB"
+        if val == 2048:
+            return "2 TB"
+        return f"{val} GB"
     return None
 
 
@@ -432,37 +441,76 @@ def extract_specs_from_title_fallback(title: str) -> Dict[str, str]:
     if brand:
         specs["Marca"] = brand
 
-    # 2. Patrón combinado RAM+Storage (ej. '8+128GB', '12+512GB', '12/512GB')
-    combo_match = re.search(r"\b(\d{1,2})\s*(?:GB)?\s*[+/]\s*(\d{2,4})\s*(GB|TB)?\b", clean_t, flags=re.IGNORECASE)
-    if combo_match:
-        ram_cand = int(combo_match.group(1))
-        stor_cand = int(combo_match.group(2))
-        unit = (combo_match.group(3) or "GB").upper()
-        if ram_cand in VALID_RAM_GB:
-            specs["Memoria RAM"] = f"{ram_cand} GB"
-        if unit == "TB" or stor_cand in VALID_STORAGE_GB:
-            specs["Almacenamiento"] = f"{stor_cand} TB" if unit == "TB" else f"{stor_cand} GB"
+    # 2. Patrón combinado RAM+Storage (ej. '4+128Gb', '8+128GB', '4GB + 128GB', '12+1TB', '16+1T', '16+1 Tera', '12/512GB')
+    combo_tb_match = re.search(
+        r"\b(2|3|4|6|8|12|16|24|32)\s*(?:GB(?:\s*RAM)?)?\s*[+/]\s*(1|2)\s*(?:TB|TERAS?|TERABYTES?|T)\b",
+        clean_t,
+        flags=re.IGNORECASE,
+    )
+    combo_match = re.search(
+        r"\b(2|3|4|6|8|12|16|24|32)\s*(?:GB(?:\s*RAM)?)?\s*[+/]\s*(32|64|128|256|512|1024|2048)\s*(?:GB|G)?\b",
+        clean_t,
+        flags=re.IGNORECASE,
+    )
+    if combo_tb_match:
+        prefix_w = clean_t[: combo_tb_match.start()].lower().strip().split()
+        sep_slice = combo_tb_match.group(0)
+        plus_pos = clean_t.find("+", combo_tb_match.start(), combo_tb_match.end())
+        has_space_after = (plus_pos != -1 and plus_pos + 1 < len(clean_t) and clean_t[plus_pos + 1].isspace())
+        has_unit = "gb" in sep_slice.split("+", 1)[0].lower() if "+" in sep_slice else True
+        if not (has_space_after and not has_unit and prefix_w and prefix_w[-1] in {"iphone", "note", "redmi", "xiaomi", "tab", "pad", "ipad", "galaxy", "moto"}):
+            ram_cand = int(combo_tb_match.group(1))
+            tb_cand = int(combo_tb_match.group(2))
+            if ram_cand in VALID_RAM_GB:
+                specs["Memoria RAM"] = f"{ram_cand} GB"
+            specs["Almacenamiento"] = f"{tb_cand} TB"
+    elif combo_match:
+        prefix_w = clean_t[: combo_match.start()].lower().strip().split()
+        sep_slice = combo_match.group(0)
+        plus_pos = clean_t.find("+", combo_match.start(), combo_match.end())
+        has_space_after = (plus_pos != -1 and plus_pos + 1 < len(clean_t) and clean_t[plus_pos + 1].isspace())
+        has_unit = "gb" in sep_slice.split("+", 1)[0].lower() if "+" in sep_slice else True
+        if not (has_space_after and not has_unit and prefix_w and prefix_w[-1] in {"iphone", "note", "redmi", "xiaomi", "tab", "pad", "ipad", "galaxy", "moto"}):
+            ram_cand = int(combo_match.group(1))
+            stor_cand = int(combo_match.group(2))
+            if ram_cand in VALID_RAM_GB:
+                specs["Memoria RAM"] = f"{ram_cand} GB"
+            if stor_cand in VALID_STORAGE_GB:
+                specs["Almacenamiento"] = (
+                    f"{stor_cand // 1024} TB" if stor_cand in {1024, 2048} else f"{stor_cand} GB"
+                )
 
-    # 3. Memoria RAM y Almacenamiento explícitos o múltiples tokens GB/TB en el título
+    # 3. Memoria RAM y Almacenamiento explícitos o múltiples tokens GB/TB/Tera/T en el título
     ram_explicit = re.search(r"\b(\d{1,2})\s*GB\s*RAM\b", clean_t, flags=re.IGNORECASE)
     if ram_explicit and int(ram_explicit.group(1)) in VALID_RAM_GB:
         specs["Memoria RAM"] = f"{int(ram_explicit.group(1))} GB"
 
-    stor_explicit = re.search(r"\b(\d{1,4})\s*(GB|TB)\s*(?:SSD|ROM|NVME)\b", clean_t, flags=re.IGNORECASE)
-    if stor_explicit:
-        val = int(stor_explicit.group(1))
-        unit = stor_explicit.group(2).upper()
-        specs["Almacenamiento"] = f"{val} {unit}"
+    stor_explicit = re.search(
+        r"\b(\d{1,4})\s*(GB|TB|TERAS?|TERABYTES?)\s*(?:SSD|ROM|NVME)?\b"
+        r"|(?<![A-Z0-9\-])([12])T(?![A-Z0-9\-])",
+        clean_t,
+        flags=re.IGNORECASE,
+    )
+    if "Almacenamiento" not in specs and stor_explicit:
+        if stor_explicit.group(3):
+            specs["Almacenamiento"] = f"{int(stor_explicit.group(3))} TB"
+        else:
+            val = int(stor_explicit.group(1))
+            unit_raw = stor_explicit.group(2).upper()
+            if unit_raw.startswith(("TB", "TERA")):
+                specs["Almacenamiento"] = f"{val} TB"
+            elif val in VALID_STORAGE_GB:
+                specs["Almacenamiento"] = f"{val // 1024} TB" if val in {1024, 2048} else f"{val} GB"
 
     # Escanear todos los tokens '{N}GB' / '{N}TB' restantes
-    all_cap_matches = re.findall(r"\b(\d{1,4})\s*(GB|TB)\b", clean_t, flags=re.IGNORECASE)
+    all_cap_matches = re.findall(r"\b(\d{1,4})\s*(GB|TB|TERAS?|TERABYTES?)\b", clean_t, flags=re.IGNORECASE)
     for num_str, unit_str in all_cap_matches:
         num = int(num_str)
         unit = unit_str.upper()
-        if unit == "TB":
+        if unit == "TB" or unit.startswith("TERA"):
             specs.setdefault("Almacenamiento", f"{num} TB")
         elif num >= 64 and num in VALID_STORAGE_GB:
-            specs.setdefault("Almacenamiento", "1 TB" if num == 1024 else f"{num} GB")
+            specs.setdefault("Almacenamiento", f"{num // 1024} TB" if num in {1024, 2048} else f"{num} GB")
         elif num < 64 and num in VALID_RAM_GB:
             specs.setdefault("Memoria RAM", f"{num} GB")
 

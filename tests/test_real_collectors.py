@@ -6090,6 +6090,369 @@ async def test_catalog_promoter_missing_ram_smartphone_merge_and_migration(tmp_p
     await test_engine.dispose()
 
 
+def test_subbrand_prefixes_compact_ram_storage_and_smartwatch_priority():
+    from app.collectors.category_registry import (
+        infer_tech_category,
+        is_valid_product_for_category,
+    )
+    from app.collectors.tech_normalizer import (
+        are_listings_variant_compatible,
+        build_canonical_product_signature,
+        build_model_core_key,
+        build_structured_match_key,
+        extract_compact_ram_storage,
+        extract_variant_profile,
+        normalize_memory_and_storage,
+    )
+
+    # 1. Prefijos sub-marca opcionales en Motorola (Moto) y separación de modelos distintos (G67 vs G06)
+    g67_a = 'Celular Libre Motorola G67 6.8" 256GB 4GB RAM'
+    g67_b = "Motorola Celular Moto G67 4GB 256GB"
+    g06_a = "Motorola Moto G06 4GB 128GB"
+    assert build_model_core_key(g67_a, "Motorola", category="celulares") == build_model_core_key(
+        g67_b, "Motorola", category="celulares"
+    )
+    assert build_canonical_product_signature(g67_a, "Motorola", category="celulares") == (
+        build_canonical_product_signature(g67_b, "Motorola", category="celulares")
+    )
+    assert build_structured_match_key(g67_a, "Motorola", category="celulares") == (
+        build_structured_match_key(g67_b, "Motorola", category="celulares")
+    )
+    assert build_model_core_key(g67_a, "Motorola", category="celulares") != build_model_core_key(
+        g06_a, "Motorola", category="celulares"
+    )
+    assert are_listings_variant_compatible(
+        extract_variant_profile(g67_a, category="celulares", brand="Motorola"),
+        extract_variant_profile(g06_a, category="celulares", brand="Motorola"),
+    ) is False
+
+    # 2. Prefijos sub-marca opcionales en Samsung (Galaxy) conservando Redmi/POCO/Magic intactos
+    a55_a = "Samsung Galaxy A55 5G 256GB 8GB"
+    a55_b = "Samsung A55 5G 256GB 8GB"
+    assert build_model_core_key(a55_a, "Samsung", category="celulares") == build_model_core_key(
+        a55_b, "Samsung", category="celulares"
+    )
+    assert build_structured_match_key(a55_a, "Samsung", category="celulares") == (
+        build_structured_match_key(a55_b, "Samsung", category="celulares")
+    )
+    assert validate_product_identity(a55_a, a55_b, "https://hiraoka.com.pe/samsung-a55-256gb", store_id="hiraoka") is True
+    assert build_model_core_key("Tablet Samsung Galaxy Tab S10 FE 128GB", "Samsung", category="tablets") == (
+        build_model_core_key("Tablet Samsung Tab S10 FE 128GB", "Samsung", category="tablets")
+    )
+
+    x14 = "Celular Xiaomi 14 256GB 12GB"
+    xr14 = "Celular Xiaomi Redmi 14 256GB 12GB"
+    xpoco = "Celular Xiaomi POCO X7 Pro 512GB 12GB"
+    xhonor = "Celular Honor Magic 7 Lite 256GB 8GB"
+    assert build_model_core_key(x14, "Xiaomi", category="celulares") != build_model_core_key(
+        xr14, "Xiaomi", category="celulares"
+    )
+    assert are_listings_variant_compatible(
+        extract_variant_profile(x14, category="celulares", brand="Xiaomi"),
+        extract_variant_profile(xr14, category="celulares", brand="Xiaomi"),
+    ) is False
+    assert "poco" in build_canonical_product_signature(xpoco, "Xiaomi", category="celulares")
+    assert "magic" in build_canonical_product_signature(xhonor, "Honor", category="celulares")
+
+    # 3. Notación compacta RAM+Storage ('4+128Gb', '4GB + 128GB', '12+1TB', '16+1T', '1 Tera')
+    g47_compact = "Motorola Celular Moto G47 4+128Gb"
+    g47_std = 'Celular Motorola Moto G47 6.8" 128GB 4GB RAM'
+    assert extract_compact_ram_storage(g47_compact) == (4, 128)
+    assert extract_compact_ram_storage(g47_std) == (4, 128)
+    assert build_structured_match_key(g47_compact, "Motorola", category="celulares") == (
+        build_structured_match_key(g47_std, "Motorola", category="celulares")
+    )
+    prof_g47 = extract_variant_profile(g47_compact, category="celulares", brand="Motorola")
+    assert prof_g47["ram_gb"] == 4 and prof_g47["storage_gb"] == 128
+    assert "plus" not in prof_g47["modifiers"]
+
+    assert normalize_memory_and_storage("Celular Xiaomi 15 Ultra 12+1TB") == "celular xiaomi 15 ultra 12gb 1tb"
+    assert normalize_memory_and_storage("Celular Xiaomi 15 Ultra 16+1T") == "celular xiaomi 15 ultra 16gb 1tb"
+    assert normalize_memory_and_storage("Celular Xiaomi 15 Ultra 16GB 1 Tera") == "celular xiaomi 15 ultra 16gb 1tb"
+    assert extract_compact_ram_storage("Celular Xiaomi 15 Ultra 16+1T") == (16, 1024)
+    assert extract_compact_ram_storage("Celular Xiaomi 15 Ultra 16GB + 2 Tera") == (16, 2048)
+    assert build_structured_match_key("Celular Xiaomi 15 Ultra 12+1TB", "Xiaomi", category="celulares") == (
+        build_structured_match_key("Celular Xiaomi 15 Ultra 12GB 1TB", "Xiaomi", category="celulares")
+    )
+    assert build_structured_match_key("Celular Xiaomi 15 Ultra 16+1T", "Xiaomi", category="celulares") == (
+        build_structured_match_key("Celular Xiaomi 15 Ultra 16GB 1 Tera", "Xiaomi", category="celulares")
+    )
+    prof_16_1t = extract_variant_profile("Celular Xiaomi 15 Ultra 16+1T", category="celulares", brand="Xiaomi")
+    assert prof_16_1t["ram_gb"] == 16 and prof_16_1t["storage_gb"] == 1024
+    assert "plus" not in prof_16_1t["modifiers"]
+    # '16+' pegado en nombre de modelo ('iPhone 16+ 256GB') sigue siendo Plus y no RAM
+    prof_16p = extract_variant_profile("Apple iPhone 16+ 256GB", category="celulares", brand="Apple")
+    assert "plus" in prof_16p["modifiers"] and prof_16p["ram_gb"] is None and prof_16p["storage_gb"] == 256
+
+    # 4. Prioridad de Smartwatches sobre Smartphones manteniendo Celular + Watch y Pro+
+    assert infer_tech_category('Smartwatch Xiaomi Redmi 1.9" Watch 4') == "smartwatches"
+    assert infer_tech_category("Galaxy Watch 7 44mm") == "smartwatches"
+    assert is_valid_product_for_category('Smartwatch Xiaomi Redmi 1.9" Watch 4', "celulares") is False
+    assert is_valid_product_for_category("Galaxy Watch 7 44mm", "celulares") is False
+
+    assert infer_tech_category("Celular Redmi Note 17 + Redmi Watch") == "celulares"
+    assert is_valid_product_for_category("Celular Redmi Note 17 + Redmi Watch", "celulares") is True
+    assert infer_tech_category("Redmi Note 17 Pro+") == "celulares"
+    assert "pro plus" in build_canonical_product_signature("Redmi Note 17 Pro+", "Xiaomi", category="celulares")
+
+
+@pytest.mark.asyncio
+async def test_catalog_promoter_moto_samsung_compact_dedupe_and_smartwatch_migration(tmp_path):
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.orm import selectinload
+
+    from app.collectors.catalog_promoter import promote_store_listings, reclassify_stored_categories
+    from app.core.database import Base
+    from app.models.entities import ProductEntity, StoreListing
+
+    db_file = tmp_path / "moto_samsung_watch_promoter.db"
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    SessionMaker = async_sessionmaker(bind=test_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with SessionMaker() as session:
+        # Smartwatch mal clasificado previamente en Smartphones
+        legacy_watch = ProductEntity(
+            id="auto_legacy_redmi_watch4",
+            title='Smartwatch Xiaomi Redmi 1.9" Watch 4',
+            category="Smartphones",
+            brand="Xiaomi",
+            best_price=349.0,
+            original_price=399.0,
+            best_store_name="Falabella",
+            best_store_url="https://www.falabella.com.pe/falabella-pe/product/9901/redmi-watch-4",
+            discount_percentage=13,
+            available_stores_count=1,
+            image_url="https://media.falabella.com.pe/9901.jpg",
+        )
+        session.add(legacy_watch)
+
+        session.add_all(
+            [
+                # A) Motorola G67 vs Moto G67 -> fusión
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_G67",
+                    category="celulares",
+                    title='Celular Libre Motorola G67 6.8" 256GB 4GB RAM',
+                    brand="Motorola",
+                    price=999.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9101/motorola-g67",
+                    image_url="https://media.falabella.com.pe/9101.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="ripley",
+                    store_sku="R_G67",
+                    category="celulares",
+                    title="Motorola Celular Moto G67 4GB 256GB",
+                    brand="Motorola",
+                    price=949.0,
+                    url="https://simple.ripley.com.pe/motorola-moto-g67-2009101p",
+                    image_url="https://rimage.ripley.com.pe/9101.jpg",
+                    in_stock=True,
+                ),
+                # B) Motorola G06 4+128Gb (Tottus 529) + Moto G06 4GB + 128GB (Tottus 599 + Falabella 699)
+                #    -> 1 producto con 1 oferta por tienda: Tottus S/ 529 y Falabella S/ 699
+                StoreListing(
+                    store="tottus",
+                    store_sku="T_G06_A",
+                    category="celulares",
+                    title="Smartphone Motorola G06 4+128Gb Verde",
+                    brand="Motorola",
+                    price=529.0,
+                    original_price=649.0,
+                    url="https://www.tottus.com.pe/tottus-pe/articulo/9102/moto-g06-verde",
+                    image_url="https://media.falabella.com.pe/9102a.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="tottus",
+                    store_sku="T_G06_B",
+                    category="celulares",
+                    title="Motorola Celular Moto G06 4GB + 128GB Azul",
+                    brand="Motorola",
+                    price=599.0,
+                    original_price=699.0,
+                    url="https://www.tottus.com.pe/tottus-pe/articulo/9103/moto-g06-azul",
+                    image_url="https://media.falabella.com.pe/9102b.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_G06",
+                    category="celulares",
+                    title="Motorola Celular Moto G06 4GB + 128GB",
+                    brand="Motorola",
+                    price=699.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9104/moto-g06",
+                    image_url="https://media.falabella.com.pe/9104.jpg",
+                    in_stock=True,
+                ),
+                # C) Motorola G47 4+128Gb vs 128GB 4GB RAM -> fusión
+                StoreListing(
+                    store="efe",
+                    store_sku="E_G47",
+                    category="celulares",
+                    title="Motorola Celular Moto G47 4+128Gb",
+                    brand="Motorola",
+                    price=749.0,
+                    url="https://www.efe.com.pe/moto-g47-4-128gb.html",
+                    image_url="https://www.efe.com.pe/media/g47.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="curacao",
+                    store_sku="C_G47",
+                    category="celulares",
+                    title='Celular Motorola Moto G47 6.8" 128GB 4GB RAM',
+                    brand="Motorola",
+                    price=799.0,
+                    url="https://www.lacuracao.pe/moto-g47-128gb.html",
+                    image_url="https://www.lacuracao.pe/media/g47.jpg",
+                    in_stock=True,
+                ),
+                # D) Samsung Galaxy A55 vs Samsung A55 -> fusión
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_A55",
+                    category="celulares",
+                    title="Samsung Galaxy A55 5G 256GB 8GB",
+                    brand="Samsung",
+                    price=1499.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9105/galaxy-a55",
+                    image_url="https://media.falabella.com.pe/9105.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="hiraoka",
+                    store_sku="H_A55",
+                    category="celulares",
+                    title="Samsung A55 5G 256GB 8GB",
+                    brand="Samsung",
+                    price=1449.0,
+                    url="https://hiraoka.com.pe/samsung-a55-256gb",
+                    image_url="https://hiraoka.com.pe/media/9105.jpg",
+                    in_stock=True,
+                ),
+                # E) Xiaomi 14 vs Xiaomi Redmi 14 -> NUNCA se fusionan
+                StoreListing(
+                    store="hiraoka",
+                    store_sku="H_X14",
+                    category="celulares",
+                    title="Celular Xiaomi 14 256GB 12GB",
+                    brand="Xiaomi",
+                    price=2499.0,
+                    url="https://hiraoka.com.pe/xiaomi-14-256gb",
+                    image_url="https://hiraoka.com.pe/media/x14.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="efe",
+                    store_sku="E_XR14",
+                    category="celulares",
+                    title="Celular Xiaomi Redmi 14 256GB 12GB",
+                    brand="Xiaomi",
+                    price=699.0,
+                    url="https://www.efe.com.pe/xiaomi-redmi-14-256gb.html",
+                    image_url="https://www.efe.com.pe/media/xr14.jpg",
+                    in_stock=True,
+                ),
+                # F) Xiaomi 15 Ultra 16+1T + 16GB 1 Tera -> fusión
+                StoreListing(
+                    store="metro",
+                    store_sku="M_15U_1T",
+                    category="celulares",
+                    title="Celular Xiaomi 15 Ultra 16+1T",
+                    brand="Xiaomi",
+                    price=4799.0,
+                    url="https://www.metro.pe/xiaomi-15-ultra-1t/p",
+                    image_url="https://www.metro.pe/media/15u.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="wong",
+                    store_sku="W_15U_TERA",
+                    category="celulares",
+                    title="Celular Xiaomi 15 Ultra 16GB 1 Tera",
+                    brand="Xiaomi",
+                    price=4899.0,
+                    url="https://www.wong.pe/xiaomi-15-ultra-1-tera/p",
+                    image_url="https://www.wong.pe/media/15u.jpg",
+                    in_stock=True,
+                ),
+                # G) Smartwatch mal etiquetado como celulares en StoreListing -> migrado a Smartwatches
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_WATCH4",
+                    category="celulares",
+                    title='Smartwatch Xiaomi Redmi 1.9" Watch 4',
+                    brand="Xiaomi",
+                    price=349.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9901/redmi-watch-4",
+                    image_url="https://media.falabella.com.pe/9901.jpg",
+                    in_stock=True,
+                ),
+            ]
+        )
+        await session.commit()
+
+        # Reclasificación automática en arranque corrige tanto StoreListing como auto_* en Neon
+        reclass_stats = await reclassify_stored_categories(session)
+        assert reclass_stats["listings_updated"] >= 1
+        assert reclass_stats["products_updated"] == 1
+        await session.refresh(legacy_watch)
+        assert legacy_watch.category == "Smartwatches"
+
+        await promote_store_listings(session)
+        products = (
+            await session.execute(
+                select(ProductEntity).options(selectinload(ProductEntity.store_offers))
+            )
+        ).scalars().all()
+
+        def _offers_set(prod):
+            return {(o.store_id, o.price) for o in prod.store_offers}
+
+        # Motorola G67 fusionado (Falabella + Ripley)
+        p_g67 = next(p for p in products if ("ripley", 949.0) in _offers_set(p))
+        assert _offers_set(p_g67) == {("ripley", 949.0), ("falabella", 999.0)}
+
+        # Motorola G06 fusionado + 1 oferta por tienda (Tottus S/ 529 + Falabella S/ 699; sin S/ 599 duplicado)
+        p_g06 = next(p for p in products if ("tottus", 529.0) in _offers_set(p))
+        assert p_g06.id != p_g67.id
+        assert len(p_g06.store_offers) == 2
+        assert p_g06.available_stores_count == 2
+        assert p_g06.best_price == 529.0
+        assert _offers_set(p_g06) == {("tottus", 529.0), ("falabella", 699.0)}
+
+        # Motorola G47 fusionado (4+128Gb + 128GB 4GB RAM)
+        p_g47 = next(p for p in products if ("efe", 749.0) in _offers_set(p))
+        assert _offers_set(p_g47) == {("efe", 749.0), ("curacao", 799.0)}
+
+        # Samsung Galaxy A55 + Samsung A55 fusionado
+        p_a55 = next(p for p in products if ("hiraoka", 1449.0) in _offers_set(p))
+        assert _offers_set(p_a55) == {("hiraoka", 1449.0), ("falabella", 1499.0)}
+
+        # Xiaomi 14 vs Xiaomi Redmi 14 separados
+        p_x14 = next(p for p in products if ("hiraoka", 2499.0) in _offers_set(p))
+        p_xr14 = next(p for p in products if ("efe", 699.0) in _offers_set(p))
+        assert p_x14.id != p_xr14.id
+
+        # Xiaomi 15 Ultra 16+1T + 16GB 1 Tera fusionado
+        p_15u = next(p for p in products if ("metro", 4799.0) in _offers_set(p))
+        assert _offers_set(p_15u) == {("metro", 4799.0), ("wong", 4899.0)}
+
+        # Smartwatch ubicado definitivamente en Smartwatches
+        p_watch = next(p for p in products if ("falabella", 349.0) in _offers_set(p))
+        assert p_watch.category == "Smartwatches"
+
+    await test_engine.dispose()
+
+
 
 
 
