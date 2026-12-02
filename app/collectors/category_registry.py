@@ -941,6 +941,8 @@ _SMARTWATCH_PRIMARY_TERMS: Tuple[str, ...] = (
     "smartwatch",
     "smartwatches",
     "reloj inteligente",
+    "pulsera inteligente",
+    "pulseras inteligentes",
     "apple watch",
     "galaxy watch",
     "galaxy fit",
@@ -959,14 +961,54 @@ _SMARTWATCH_PRIMARY_TERMS: Tuple[str, ...] = (
     "garmin",
 )
 _SMARTWATCH_NON_DEVICE_RE = re.compile(
-    r"\b(?:correa|malla|pulsera|funda|case|mica|cargador|charger|cable|adaptador|soporte|dock|"
+    r"\b(?:correa|malla|pulsera(?!\s+inteligente)|funda|case|mica|cargador|charger|cable|adaptador|soporte|dock|"
     r"radio\s+reloj|reloj\s+despertador|despertador|de\s+pared|de\s+mesa)\b"
 )
 _SMARTWATCH_CONFLICT_FAMILY_RE = re.compile(
     r"\b(?:consola|playstation|ps5|ps4|nintendo|xbox|switch|echo\s+(?:spot|show|dot)|alexa)\b"
 )
 _SMARTWATCH_PHONE_EXCLUSION_RE = re.compile(
-    r"\b(?:smartwatch|smartwatches|watch|reloj|relojes|smartband|smart\s+band|mi\s+band|galaxy\s+fit)\b"
+    r"\b(?:smartwatch|smartwatches|watch|reloj|relojes|smartband|smart\s+band|mi\s+band|galaxy\s+fit|pulsera\s+inteligente)\b"
+)
+_AUDIO_PHONE_EXCLUSION_RE = re.compile(
+    r"\b(?:parlante|parlantes|altavoz|altavoces|speaker|speakers|bocina|bocinas|"
+    r"soundbar|barra\s+de\s+sonido|subwoofer|minicomponente|torre\s+de\s+sonido|equipo\s+de\s+sonido)\b"
+)
+_PHONE_EXPLICIT_NOUNS: Tuple[str, ...] = (
+    "celular",
+    "celulares",
+    "smartphone",
+    "smartphones",
+    "telefono celular",
+)
+_AUDIFONOS_EXPLICIT_TERMS: Tuple[str, ...] = (
+    "audifono",
+    "audifonos",
+    "auricular",
+    "auriculares",
+    "headphone",
+    "headphones",
+    "earbud",
+    "earbuds",
+    "earphone",
+    "headset",
+    "headsets",
+    "airpods",
+)
+_AUDIO_EXPLICIT_TERMS: Tuple[str, ...] = (
+    "parlante",
+    "parlantes",
+    "altavoz",
+    "altavoces",
+    "speaker",
+    "speakers",
+    "bocina",
+    "barra de sonido",
+    "soundbar",
+    "subwoofer",
+    "minicomponente",
+    "torre de sonido",
+    "equipo de sonido",
 )
 
 
@@ -1069,66 +1111,186 @@ def _has_audifonos_keyword(clean_text: str) -> bool:
     return True
 
 
-def _classify_clean_text(clean_text: str) -> Optional[str]:
-    if not clean_text:
+def _classify_phase_a_explicit_noun(
+    clean_text: str,
+    *,
+    has_acc_lead: bool,
+    has_consumable: bool,
+    starts_with_acc_noun: bool,
+) -> Optional[str]:
+    """
+    Fase A (Puerta de Sustantivo Explícito):
+    Cuando el producto principal declara explícitamente su tipo de dispositivo ('parlante',
+    'smartwatch', 'audífono', 'tablet', 'laptop', 'televisor', 'monitor', 'impresora',
+    'celular', 'consola', 'cámara'), fija su categoría canónica con prioridad absoluta sobre
+    cualquier palabra secundaria de marca o modelo ('Pixel' en 'Pixel Art', 'Redmi', 'Galaxy').
+    """
+    if has_acc_lead or starts_with_acc_noun:
         return None
 
-    has_acc_lead = clean_text.startswith(_ACCESSORY_LEAD_PREFIXES)
-    has_consumable = bool(_CONSUMABLE_WORDS_RE.search(clean_text))
-    starts_with_acc_noun = clean_text.startswith(
-        (
-            "cargador ", "cargadores ", "charger ", "chargers ", "power bank", "powerbank",
-            "bateria ", "adaptador ", "cooler ", "base ", "soporte ", "rack ", "brazo ",
-            "hub ", "docking ", "teclado ", "mouse ", "raton ", "webcam ", "pendrive ",
-            "memoria ", "disco ", "ssd ", "hdd ", "router ", "modem ", "repetidor ",
-            "extensor ", "estabilizador ", "supresor ", "ups ", "funda ", "case ",
-            "carcasa ", "estuche ", "mica ", "protector ", "correa ", "cable ",
-        )
-    )
-    has_primary_device = (
-        not starts_with_acc_noun
-        and not bool(
-            re.search(
-                r"\b(?:para|compatible\s+con)\s+(?:laptop|notebook|macbook|pc|tv|televisor|tablet|ipad|celular|ps5|xbox|monitor)\b",
-                clean_text,
-            )
-        )
+    # A1. Smart Home con sustantivo explícito antes que parlante/cámara/reloj (Echo Dot, Tapo, Cerradura)
+    if (
+        not _is_tv_device(clean_text)
+        and not _is_video_projector(clean_text)
         and _contains_any_term(
             clean_text,
             (
-                "laptop", "notebook", "macbook", "ultrabook", "chromebook",
-                "vivobook", "zenbook", "ideapad", "thinkpad", "victus", "loq",
-                "tuf", "aspire", "nitro", "predator", "omnibook", "pavilion", "omen",
-                "tablet", "tableta", "ipad", "galaxy tab", "matepad", "redmi pad",
-                "televisor", "smart tv", "celular", "smartphone", "iphone",
-                "galaxy s", "galaxy a", "galaxy z", "oppo find", "oppo reno",
+                "aspiradora robot",
+                "robot aspirador",
+                "echo show",
+                "echo dot",
+                "echo pop",
+                "echo spot",
+                "echo studio",
+                "echo hub",
+                "cerradura inteligente",
+                "cerradura digital",
+                "timbre inteligente",
+                "camara de seguridad",
+                "camara wifi",
+                "camara ip",
             ),
         )
-    )
+    ):
+        return "smart_home"
 
-    # Nivel 0: Gimbals / cargadores independientes / accesorios explícitos de montaje antes que equipos principales
-    if _is_gimbal_stabilizer(clean_text):
+    # A2. Tablets explícito
+    if (
+        not _contains_any_term(clean_text, ("tableta grafica", "wacom"))
+        and not re.search(r"\b(?:para|compatible\s+con)\s+(?:tablet|tableta|ipad)\b", clean_text)
+        and _contains_any_term(clean_text, ("tablet", "tableta", "ipad"))
+    ):
+        return "tablets"
+
+    # A3. Laptops explícito
+    if (
+        not _contains_any_term(clean_text, ("legion go", "rog ally", "steam deck"))
+        and not re.search(r"\b(?:para|compatible\s+con)\s+(?:laptop|notebook|macbook)\b", clean_text)
+        and _contains_any_term(clean_text, ("laptop", "notebook", "macbook", "ultrabook", "chromebook"))
+    ):
+        return "laptops"
+
+    # A4. Televisores y Proyectores explícito
+    if (
+        _contains_any_term(clean_text, ("televisor", "smart tv", "proyector", "videoproyector", "video proyector"))
+        and (_is_tv_device(clean_text) or _is_video_projector(clean_text))
+    ):
+        return "televisores"
+
+    # A5. Monitores explícito (antes que Audio para no desviar 'Monitor con Parlantes')
+    if (
+        not _is_video_projector(clean_text)
+        and not _is_tv_device(clean_text)
+        and not re.search(r"\b(?:para|compatible\s+con)\s+monitores?\b", clean_text)
+        and _contains_any_term(clean_text, ("monitor", "monitores"))
+    ):
+        return "monitores"
+
+    # A6. Smartwatches y Wearables explícito (antes que Smartphones y Audio)
+    if (
+        _contains_any_term(
+            clean_text,
+            ("smartwatch", "smartwatches", "reloj inteligente", "smartband", "smart band", "pulsera inteligente"),
+        )
+        and _is_smartwatch_device(clean_text)
+    ):
+        return "smartwatches"
+
+    # A7. Impresoras explícito
+    if (
+        not has_consumable
+        and not clean_text.startswith(("tinta ", "toner ", "cartucho ", "botella ", "repuesto ", "cabezal "))
+        and not re.search(r"\b(?:para|compatible\s+con)\s+(?:impresora|multifuncional)\b", clean_text)
+        and _contains_any_term(clean_text, ("impresora", "impresoras", "multifuncional"))
+    ):
+        return "impresoras"
+
+    # A8. Consolas explícito
+    if (
+        not _CONSOLE_NON_HARDWARE_PREFIX_RE.match(clean_text)
+        and not re.search(
+            r"\b(?:para|compatible\s+con)\s+(?:consola|playstation|ps5|ps4|nintendo\s+switch|xbox)\b",
+            clean_text,
+        )
+        and _contains_any_term(clean_text, ("consola", "nintendo switch", "playstation", "xbox"))
+    ):
+        return "consolas"
+
+    # A9. Smartphones explícito (salvo si el producto principal es un smartwatch o accesorio para celular)
+    if (
+        not _SMARTWATCH_PHONE_EXCLUSION_RE.search(clean_text)
+        and not re.search(
+            r"\b(?:para|compatible\s+con)\s+(?:celular|celulares|smartphone|smartphones|telefono)\b",
+            clean_text,
+        )
+        and _contains_any_term(clean_text, _PHONE_EXPLICIT_NOUNS)
+    ):
+        return "celulares"
+
+    # A10. Audífonos explícito
+    if _contains_any_term(clean_text, _AUDIFONOS_EXPLICIT_TERMS) and _has_audifonos_keyword(clean_text):
+        return "audifonos"
+
+    # A11. Audio explícito (parlante/altavoz/speaker/soundbar/subwoofer -> SIEMPRE Audio, aunque diga Pixel Art)
+    is_main_screen_device = _contains_any_term(
+        clean_text,
+        ("laptop", "notebook", "televisor", "smart tv", "celular", "smartphone", "tablet", "ipad", "monitor"),
+    )
+    if not is_main_screen_device and _contains_any_term(clean_text, _AUDIO_EXPLICIT_TERMS):
+        return "audio"
+
+    # A12. Cámaras / Gimbals / Drones explícito (excluye webcams y cámaras IP de seguridad)
+    if (
+        not _contains_any_term(clean_text, ("webcam", "camara web", "camara de seguridad", "camara wifi", "camara ip"))
+        and (
+            _contains_any_term(
+                clean_text,
+                (
+                    "camara digital",
+                    "camara mirrorless",
+                    "camara reflex",
+                    "camara instantanea",
+                    "camara deportiva",
+                    "camara de accion",
+                    "camara de video",
+                    "videocamara",
+                    "dslr",
+                    "gimbal",
+                    "dron",
+                    "drone",
+                ),
+            )
+            or (
+                clean_text.startswith(("camara ", "camaras "))
+                and not _contains_any_term(clean_text, _PHONE_EXPLICIT_NOUNS)
+            )
+        )
+    ):
         return "camaras"
 
-    if _is_standalone_charger(clean_text):
-        return "accesorios_pc"
+    return None
 
-    if clean_text.startswith(("rack ", "soporte ", "brazo ")):
-        if re.search(r"\b(?:monitor|laptop|notebook)\b", clean_text) and not re.search(r"\b(?:tv|televisor)\b", clean_text):
-            return "accesorios_pc"
-        return None
 
-    # Nivel 1: Equipos principales (el producto principal siempre prevalece tras limpiar combos)
-    # 1. Tablets (evaluada antes que celulares para no clasificar Galaxy Tab como celular, excluye tabletas gráficas)
+def _classify_phase_b_model_fallback(
+    clean_text: str,
+    *,
+    has_acc_lead: bool,
+    has_consumable: bool,
+    has_primary_device: bool,
+    starts_with_acc_noun: bool,
+) -> Optional[str]:
+    """
+    Fase B (Fallback por modelo cuando Fase A no encontró sustantivo explícito):
+    Aplica coincidencia por series/modelos manteniendo Smartwatches antes que Smartphones
+    y restringiendo 'Pixel' únicamente a 'google pixel' o 'pixel <N>' (nunca 'pixel art').
+    """
+    # 1. Tablets por familia (Galaxy Tab, Redmi Pad, MatePad, etc.)
     if (
         not has_acc_lead
         and not _contains_any_term(clean_text, ("tableta grafica", "wacom"))
         and _contains_any_term(
             clean_text,
             (
-                "tablet",
-                "tableta",
-                "ipad",
                 "galaxy tab",
                 "samsung tab",
                 "redmi pad",
@@ -1142,7 +1304,7 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
     ):
         return "tablets"
 
-    # 2. Laptops (excluye soportes/coolers 'para laptop' y consolas 'legion go')
+    # 2. Laptops por línea
     if (
         not has_acc_lead
         and not starts_with_acc_noun
@@ -1151,11 +1313,6 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
         and _contains_any_term(
             clean_text,
             (
-                "laptop",
-                "notebook",
-                "macbook",
-                "ultrabook",
-                "chromebook",
                 "ideapad",
                 "thinkpad",
                 "legion",
@@ -1181,25 +1338,29 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
     ):
         return "laptops"
 
-    # 3. Televisores y Proyectores (SIEMPRE antes de Smart Home y Monitores)
+    # 3. Televisores y Proyectores por tecnología/código
     if not has_acc_lead and (_is_tv_device(clean_text) or _is_video_projector(clean_text)):
         return "televisores"
 
-    # 4. Smartwatches y Wearables (SIEMPRE antes de Smartphones para evitar que 'Smartwatch Xiaomi Redmi ...' caiga en Smartphones)
+    # 4. Smartwatches y Wearables (antes que Smartphones)
     if not has_acc_lead and not starts_with_acc_noun and _is_smartwatch_device(clean_text):
         return "smartwatches"
 
-    # 5. Smartphones (después de Smartwatches; excluye estrictamente watch/reloj/smartband tras limpiar combos)
-    is_non_phone_wearable_or_audio = bool(_SMARTWATCH_PHONE_EXCLUSION_RE.search(clean_text)) or (
-        _contains_any_term(
-            clean_text,
-            (
-                "galaxy buds", "redmi buds", "galaxy watch", "galaxy fit",
-                "redmi watch", "xiaomi watch", "huawei watch", "apple watch",
-                "airpods", "freebuds", "watch fit", "watch gt",
-            ),
+    # 5. Smartphones por serie/modelo (Pixel restringido a 'google pixel' o 'pixel \d+')
+    is_non_phone_wearable_or_audio = (
+        bool(_SMARTWATCH_PHONE_EXCLUSION_RE.search(clean_text))
+        or bool(_AUDIO_PHONE_EXCLUSION_RE.search(clean_text))
+        or (
+            _contains_any_term(
+                clean_text,
+                (
+                    "galaxy buds", "redmi buds", "galaxy watch", "galaxy fit",
+                    "redmi watch", "xiaomi watch", "huawei watch", "apple watch",
+                    "airpods", "freebuds", "watch fit", "watch gt",
+                ),
+            )
+            and not _contains_any_term(clean_text, ("celular", "smartphone"))
         )
-        and not _contains_any_term(clean_text, ("celular", "smartphone"))
     )
     if (
         not has_acc_lead
@@ -1209,8 +1370,6 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
             _contains_any_term(
                 clean_text,
                 (
-                    "celular",
-                    "smartphone",
                     "iphone",
                     "galaxy s",
                     "galaxy a",
@@ -1250,7 +1409,6 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
                     "vivo v",
                     "vivo y",
                     "vivo x",
-                    "pixel ",
                     "oneplus",
                     "infinix",
                     "tecno ",
@@ -1259,6 +1417,7 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
                     "nubia",
                 ),
             )
+            or bool(re.search(r"\b(?:google\s+pixel|pixel\s+\d{1,2}[a-z]?)\b", clean_text))
             or bool(re.search(r"\bsamsung\s+(?:[asmf]\d{1,3}[a-z]?|z\s*(?:fold|flip))\b", clean_text))
             or (
                 bool(re.search(r"\bredmi\s+(?:\d{1,2}[a-z]?|turbo)\b(?!\.\d)", clean_text))
@@ -1282,44 +1441,30 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
     ):
         return "celulares"
 
-    # 6. Consolas (excluyendo juegos, mandos y estuches cuando el título base empieza por ellos)
+    # 6. Consolas por abreviatura/portátil
     if not _CONSOLE_NON_HARDWARE_PREFIX_RE.match(clean_text) and _contains_any_term(
         clean_text,
-        (
-            "consola",
-            "playstation 5",
-            "ps5",
-            "playstation 4",
-            "ps4",
-            "nintendo switch",
-            "xbox series",
-            "steam deck",
-            "rog ally",
-            "legion go",
-        ),
+        ("playstation 5", "ps5", "playstation 4", "ps4", "xbox series", "steam deck", "rog ally", "legion go"),
     ):
         return "consolas"
 
-    # 7. Monitores (excluye estrictamente proyectores, TVs y soportes/brazos sin monitor principal)
+    # 7. Monitores por línea
     if (
         not has_acc_lead
         and not _is_video_projector(clean_text)
         and not _is_tv_device(clean_text)
-        and _contains_any_term(clean_text, ("monitor", "monitores", "ultragear", "odyssey g", "zenscreen", "proart"))
+        and _contains_any_term(clean_text, ("ultragear", "odyssey g", "zenscreen", "proart"))
     ):
         return "monitores"
 
-    # 8. Impresoras (excluye consumibles/tintas sueltas sin palabra de equipo)
-    has_printer_noun = _contains_any_term(clean_text, ("impresora", "multifuncional", "escaner"))
-    if not has_consumable or has_printer_noun:
-        if _contains_any_term(
-            clean_text,
-            ("impresora", "multifuncional", "ecotank", "smart tank", "pixma", "laserjet", "deskjet", "escaner"),
-        ):
-            return "impresoras"
+    # 8. Impresoras por línea
+    if not has_consumable and _contains_any_term(
+        clean_text,
+        ("ecotank", "smart tank", "pixma", "laserjet", "deskjet", "escaner"),
+    ):
+        return "impresoras"
 
-    # Nivel 2: Categorías especializadas con reglas negativas de pureza
-    # 9. Smart Home y Domótica (excluye TVs/proyectores; va antes que Audio/Cámaras para Echo Dot y Tapo)
+    # 9. Smart Home y Domótica
     if not has_acc_lead and not _is_tv_device(clean_text) and not _is_video_projector(clean_text):
         has_smart_home_purifier = "purificador" in clean_text and any(
             w in clean_text for w in ("inteligente", "smart", "wifi", "wi fi", "xiaomi", "hepa", "aire")
@@ -1327,71 +1472,29 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
         if has_smart_home_purifier or _contains_any_term(clean_text, _SMART_HOME_TERMS):
             return "smart_home"
 
-    # 10. Audífonos (solo sustantivo principal de audífono/auricular; excluye celular, cargador, funda, cable, parlante)
+    # 10. Audífonos por línea
     if not has_acc_lead and _has_audifonos_keyword(clean_text):
         return "audifonos"
 
-    # 11. Cámaras, Drones y Gimbals (excluye webcams y cámaras Wi-Fi/IP de seguridad)
+    # 11. Cámaras y Gimbals por línea
     if (
         not has_acc_lead
         and not _contains_any_term(clean_text, ("webcam", "camara web", "camara de seguridad", "camara wifi", "camara ip"))
         and _contains_any_term(
             clean_text,
-            (
-                "camara digital",
-                "camara mirrorless",
-                "camara reflex",
-                "dslr",
-                "camara instantanea",
-                "instax",
-                "camara deportiva",
-                "camara de accion",
-                "gopro",
-                "insta360",
-                "videocamara",
-                "camara de video",
-                "handycam",
-                "dron",
-                "drone",
-                "dji ",
-                "eos r",
-                "zv-e",
-                "alpha a6",
-                "alpha a7",
-                "gimbal",
-                "osmo",
-            ),
+            ("instax", "gopro", "insta360", "handycam", "dji ", "eos r", "zv-e", "alpha a6", "alpha a7", "osmo"),
         )
     ):
         return "camaras"
 
-    # 12. Audio (excluye dispositivos con pantalla principal)
+    # 12. Audio por línea
     is_main_screen_device = _contains_any_term(
         clean_text,
         ("laptop", "notebook", "televisor", "smart tv", "celular", "smartphone", "tablet", "ipad", "monitor"),
     )
     if not has_acc_lead and not is_main_screen_device and _contains_any_term(
         clean_text,
-        (
-            "parlante",
-            "parlantes",
-            "altavoz",
-            "bocina",
-            "soundbar",
-            "barra de sonido",
-            "home theater",
-            "minicomponente",
-            "equipo de sonido",
-            "torre de sonido",
-            "one body",
-            "one box",
-            "partybox",
-            "xboom",
-            "boombox",
-            "subwoofer",
-            "radio portatil",
-            "tornamesa",
-        ),
+        ("home theater", "one body", "one box", "partybox", "xboom", "boombox", "radio portatil", "tornamesa"),
     ):
         return "audio"
 
@@ -1436,7 +1539,7 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
     ):
         return "almacenamiento_redes"
 
-    # 14. Accesorios y Periféricos PC (incluye cargadores y estabilizadores eléctricos/UPS, excluye gimbals)
+    # 14. Accesorios y Periféricos PC
     if (
         not has_primary_device
         and not _is_gimbal_stabilizer(clean_text)
@@ -1489,6 +1592,77 @@ def _classify_clean_text(clean_text: str) -> Optional[str]:
         return "accesorios_pc"
 
     return None
+
+
+def _classify_clean_text(clean_text: str) -> Optional[str]:
+    if not clean_text:
+        return None
+
+    has_acc_lead = clean_text.startswith(_ACCESSORY_LEAD_PREFIXES) and not clean_text.startswith(
+        ("pulsera inteligente", "pulseras inteligentes")
+    )
+    has_consumable = bool(_CONSUMABLE_WORDS_RE.search(clean_text))
+    starts_with_acc_noun = clean_text.startswith(
+        (
+            "cargador ", "cargadores ", "charger ", "chargers ", "power bank", "powerbank",
+            "bateria ", "adaptador ", "cooler ", "base ", "soporte ", "rack ", "brazo ",
+            "hub ", "docking ", "teclado ", "mouse ", "raton ", "webcam ", "pendrive ",
+            "memoria ", "disco ", "ssd ", "hdd ", "router ", "modem ", "repetidor ",
+            "extensor ", "estabilizador ", "supresor ", "ups ", "funda ", "case ",
+            "carcasa ", "estuche ", "mica ", "protector ", "correa ", "cable ",
+        )
+    )
+    has_primary_device = (
+        not starts_with_acc_noun
+        and not bool(
+            re.search(
+                r"\b(?:para|compatible\s+con)\s+(?:laptop|notebook|macbook|pc|tv|televisor|tablet|ipad|celular|ps5|xbox|monitor)\b",
+                clean_text,
+            )
+        )
+        and _contains_any_term(
+            clean_text,
+            (
+                "laptop", "notebook", "macbook", "ultrabook", "chromebook",
+                "vivobook", "zenbook", "ideapad", "thinkpad", "victus", "loq",
+                "tuf", "aspire", "nitro", "predator", "omnibook", "pavilion", "omen",
+                "tablet", "tableta", "ipad", "galaxy tab", "matepad", "redmi pad",
+                "televisor", "smart tv", "celular", "smartphone", "iphone",
+                "galaxy s", "galaxy a", "galaxy z", "oppo find", "oppo reno",
+            ),
+        )
+    )
+
+    # Nivel 0: Gimbals / cargadores independientes / racks explícitos de montaje antes que equipos principales
+    if _is_gimbal_stabilizer(clean_text):
+        return "camaras"
+
+    if _is_standalone_charger(clean_text):
+        return "accesorios_pc"
+
+    if clean_text.startswith(("rack ", "soporte ", "brazo ")):
+        if re.search(r"\b(?:monitor|laptop|notebook)\b", clean_text) and not re.search(r"\b(?:tv|televisor)\b", clean_text):
+            return "accesorios_pc"
+        return None
+
+    # Fase A: Puerta de Sustantivo Explícito
+    phase_a_cat = _classify_phase_a_explicit_noun(
+        clean_text,
+        has_acc_lead=has_acc_lead,
+        has_consumable=has_consumable,
+        starts_with_acc_noun=starts_with_acc_noun,
+    )
+    if phase_a_cat is not None:
+        return phase_a_cat
+
+    # Fase B: Fallback por modelo cuando Fase A no detectó sustantivo explícito
+    return _classify_phase_b_model_fallback(
+        clean_text,
+        has_acc_lead=has_acc_lead,
+        has_consumable=has_consumable,
+        has_primary_device=has_primary_device,
+        starts_with_acc_noun=starts_with_acc_noun,
+    )
 
 
 _STORAGE_NETWORK_VALID_RE = re.compile(
@@ -1575,6 +1749,8 @@ def is_valid_product_for_category(title: str, category: str, url: str = "") -> b
         if clean.startswith(_ACCESSORY_LEAD_PREFIXES):
             return False
         if _SMARTWATCH_PHONE_EXCLUSION_RE.search(clean):
+            return False
+        if _AUDIO_PHONE_EXCLUSION_RE.search(clean) and not _contains_any_term(clean, _PHONE_EXPLICIT_NOUNS):
             return False
         return True
 

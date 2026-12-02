@@ -628,28 +628,31 @@ def _enrich_raw_listing(
     )
 
 
-def _smartphone_model_storage_key(
+_MOBILE_RAM_FALLBACK_CATEGORIES: Set[str] = {"celulares", "tablets"}
+
+
+def _mobile_model_storage_key(
     brand: str,
     model_core_key: Optional[Tuple[str, str, str, str]],
     storages: Optional[Set[str]],
-) -> Optional[Tuple[str, str, str]]:
-    """Clave `(marca, modelo_normalizado, almacenamiento_gb)` para desambiguar RAM omitida en Smartphones."""
+) -> Optional[Tuple[str, str, str, str]]:
+    """Clave `(categoria, marca, modelo_normalizado, almacenamiento_gb)` para desambiguar RAM omitida en Smartphones y Tablets."""
     if not model_core_key or len(model_core_key) < 3:
         return None
     cat_tok, _, core_sig, _ = model_core_key
-    if cat_tok != "celulares" or not core_sig:
+    if cat_tok not in _MOBILE_RAM_FALLBACK_CATEGORIES or not core_sig:
         return None
     brand_low = strip_accents_lower(brand or "").strip()
     stor_set = {str(s).strip().lower() for s in (storages or []) if s}
     if not brand_low or len(stor_set) != 1:
         return None
-    return (brand_low, core_sig, next(iter(stor_set)))
+    return (cat_tok, brand_low, core_sig, next(iter(stor_set)))
 
 
 def _match_existing_product(
     cand: _EnrichedListing,
     base_products_meta: Sequence[Dict[str, Any]],
-    catalog_rams_by_model_storage: Optional[Dict[Tuple[str, str, str], Set[str]]] = None,
+    catalog_rams_by_model_storage: Optional[Dict[Tuple[str, str, str, str], Set[str]]] = None,
 ) -> Optional[Tuple[ProductEntity, str]]:
     """
     Paso 1: Verifica si un listing coincide estrictamente con algún producto existente (`prod_*`):
@@ -678,7 +681,7 @@ def _match_existing_product(
                 return (meta["entity"], "url_parent_id")
 
     cand_rams = cand.variant_profile.get("rams") or set()
-    cand_phone_group_key = _smartphone_model_storage_key(
+    cand_phone_group_key = _mobile_model_storage_key(
         cand.brand,
         cand.model_core_key,
         cand.variant_profile.get("storages"),
@@ -763,7 +766,7 @@ def _match_existing_product(
 
 def _cluster_remaining_listings(
     items: Sequence[_EnrichedListing],
-    external_smartphone_rams: Optional[Dict[Tuple[str, str, str], Set[str]]] = None,
+    external_mobile_rams: Optional[Dict[Tuple[str, str, str, str], Set[str]]] = None,
 ) -> Tuple[List[List[_EnrichedListing]], int]:
     """
     Paso 2: Agrupa los listings restantes mediante Union-Find validando compatibilidad mutua de
@@ -968,25 +971,25 @@ def _cluster_remaining_listings(
         if chosen_target is not None:
             _try_union(members_inc[0], comp_members[chosen_target][0])
 
-    # Pasada segura para Smartphones con RAM omitida en título/specs (`ram_gb=None`):
-    # solo fusiona si `(marca, modelo_normalizado, almacenamiento_gb)` tiene un único valor inequívoco de RAM en el catálogo.
-    smartphone_rams_by_group: Dict[Tuple[str, str, str], Set[str]] = {
-        k: set(v) for k, v in (external_smartphone_rams or {}).items()
+    # Pasada segura para Smartphones y Tablets con RAM omitida en título/specs (`ram_gb=None`):
+    # solo fusiona si `(categoría, marca, modelo_normalizado, almacenamiento_gb)` tiene un único valor inequívoco de RAM en el catálogo.
+    mobile_rams_by_group: Dict[Tuple[str, str, str, str], Set[str]] = {
+        k: set(v) for k, v in (external_mobile_rams or {}).items()
     }
-    ram_components_by_group: Dict[Tuple[str, str, str], List[int]] = {}
+    ram_components_by_group: Dict[Tuple[str, str, str, str], List[int]] = {}
     for root_id, members_idx in list(comp_members.items()):
         for k in members_idx:
             it_k = items[k]
             rams_k = it_k.variant_profile.get("rams") or set()
             if len(rams_k) != 1:
                 continue
-            g_key = _smartphone_model_storage_key(
+            g_key = _mobile_model_storage_key(
                 it_k.brand,
                 it_k.model_core_key,
                 it_k.variant_profile.get("storages"),
             )
             if g_key is not None:
-                smartphone_rams_by_group.setdefault(g_key, set()).update(rams_k)
+                mobile_rams_by_group.setdefault(g_key, set()).update(rams_k)
                 bucket_roots = ram_components_by_group.setdefault(g_key, [])
                 if root_id not in bucket_roots:
                     bucket_roots.append(root_id)
@@ -995,27 +998,27 @@ def _cluster_remaining_listings(
         if no_ram_root not in comp_members:
             continue
         members_no_ram = comp_members[no_ram_root]
-        group_keys_no_ram: Set[Tuple[str, str, str]] = set()
-        all_missing_ram_smartphones = True
+        group_keys_no_ram: Set[Tuple[str, str, str, str]] = set()
+        all_missing_ram_mobiles = True
         for k in members_no_ram:
             it_k = items[k]
-            if it_k.effective_category != "celulares" or bool(it_k.variant_profile.get("rams")):
-                all_missing_ram_smartphones = False
+            if it_k.effective_category not in _MOBILE_RAM_FALLBACK_CATEGORIES or bool(it_k.variant_profile.get("rams")):
+                all_missing_ram_mobiles = False
                 break
-            gk = _smartphone_model_storage_key(
+            gk = _mobile_model_storage_key(
                 it_k.brand,
                 it_k.model_core_key,
                 it_k.variant_profile.get("storages"),
             )
             if gk is None:
-                all_missing_ram_smartphones = False
+                all_missing_ram_mobiles = False
                 break
             group_keys_no_ram.add(gk)
-        if not all_missing_ram_smartphones or len(group_keys_no_ram) != 1:
+        if not all_missing_ram_mobiles or len(group_keys_no_ram) != 1:
             continue
 
         g_key = next(iter(group_keys_no_ram))
-        catalog_rams = smartphone_rams_by_group.get(g_key, set())
+        catalog_rams = mobile_rams_by_group.get(g_key, set())
         if len(catalog_rams) != 1:
             continue
 
@@ -1437,14 +1440,14 @@ async def promote_store_listings(
 
     summary.active_listings_scanned = len(raw_rows)
 
-    catalog_rams_by_model_storage: Dict[Tuple[str, str, str], Set[str]] = {}
+    catalog_rams_by_model_storage: Dict[Tuple[str, str, str, str], Set[str]] = {}
     for meta in base_products_meta:
-        if meta.get("cat_slug") != "celulares":
+        if meta.get("cat_slug") not in _MOBILE_RAM_FALLBACK_CATEGORIES:
             continue
         m_rams = (meta.get("profile") or {}).get("rams") or set()
         if len(m_rams) != 1:
             continue
-        gk = _smartphone_model_storage_key(
+        gk = _mobile_model_storage_key(
             meta.get("brand_low") or "",
             meta.get("model_core_key"),
             (meta.get("profile") or {}).get("storages"),
@@ -1452,12 +1455,12 @@ async def promote_store_listings(
         if gk is not None:
             catalog_rams_by_model_storage.setdefault(gk, set()).update(m_rams)
     for item in enriched:
-        if item.effective_category != "celulares":
+        if item.effective_category not in _MOBILE_RAM_FALLBACK_CATEGORIES:
             continue
         i_rams = item.variant_profile.get("rams") or set()
         if len(i_rams) != 1:
             continue
-        gk = _smartphone_model_storage_key(
+        gk = _mobile_model_storage_key(
             item.brand,
             item.model_core_key,
             item.variant_profile.get("storages"),

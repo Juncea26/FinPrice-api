@@ -6453,6 +6453,470 @@ async def test_catalog_promoter_moto_samsung_compact_dedupe_and_smartwatch_migra
     await test_engine.dispose()
 
 
+def test_two_phase_category_classifier_mobile_soc_cleanup_and_laptop_protection():
+    from app.collectors.category_registry import (
+        infer_tech_category,
+        is_valid_product_for_category,
+    )
+    from app.collectors.color_stripper import strip_color_tokens
+    from app.collectors.tech_normalizer import (
+        are_listings_variant_compatible,
+        build_canonical_product_signature,
+        build_model_core_key,
+        build_structured_match_key,
+        extract_variant_profile,
+    )
+
+    # 1. Fase A: Sustantivo explícito prevalece siempre sobre palabras secundarias como Pixel Art / Pixel
+    sp_a = "LG Parlante XBOOM XL7T 250W Bluetooth IPX4 Pixel Art"
+    sp_b = "Parlante Bluetooth LG XL9T Xboom 1000W IPX4 Pixel"
+    assert infer_tech_category(sp_a) == "audio"
+    assert infer_tech_category(sp_b) == "audio"
+    assert is_valid_product_for_category(sp_a, "celulares") is False
+    assert is_valid_product_for_category(sp_b, "celulares") is False
+
+    assert infer_tech_category("Google Pixel 9 128GB") == "celulares"
+    assert is_valid_product_for_category("Google Pixel 9 128GB", "celulares") is True
+    assert infer_tech_category("Pulsera Inteligente Xiaomi Band 9") == "smartwatches"
+
+    # 2. Limpieza genérica de colores, ruido de marketing y SoCs en Tablets/Smartphones
+    assert strip_color_tokens('Tablet Lenovo Idea Tab 11" 8GB 128GB Polar') == 'Tablet Lenovo Idea Tab 11" 8GB 128GB'
+    assert (
+        strip_color_tokens('Tablet Lenovo Idea Tab Pro 12.7" Touch 8GB 256GB Luna Grey')
+        == 'Tablet Lenovo Idea Tab Pro 12.7" Touch 8GB 256GB'
+    )
+
+    tab_pro_wong = 'Tablet Lenovo Idea Tab Pro 12.7" IPS 3k 144Hz Touch 8GB 256GB MediaTek Dimensity 8300 Luna Grey'
+    tab_pro_tot = 'Tablet Lenovo Idea Tab Pro 12.7" 3K 144HZ 8GB 256GB'
+    tab_pro_rip = 'Tablet Lenovo Idea Tab Pro 12.7" 256GB Gris'
+    tab_pro_hir = 'Tablet Lenovo Idea Tab Pro 12.7" 8GB RAM 256GB Almacenamiento Wi-Fi'
+
+    assert build_model_core_key(tab_pro_wong, "Lenovo", category="tablets") == (
+        build_model_core_key(tab_pro_tot, "Lenovo", category="tablets")
+    ) == (
+        build_model_core_key(tab_pro_rip, "Lenovo", category="tablets")
+    ) == (
+        build_model_core_key(tab_pro_hir, "Lenovo", category="tablets")
+    )
+    assert build_structured_match_key(tab_pro_wong, "Lenovo", category="tablets") == (
+        build_structured_match_key(tab_pro_hir, "Lenovo", category="tablets")
+    )
+    assert are_listings_variant_compatible(
+        extract_variant_profile(tab_pro_wong, category="tablets", brand="Lenovo"),
+        extract_variant_profile(tab_pro_rip, category="tablets", brand="Lenovo"),
+    ) is True
+
+    tab_11_a = 'Tablet Lenovo Idea Tab 11" 8GB 128GB Wi-Fi'
+    tab_11_b = 'Tablet Lenovo Idea Tab 11" 8GB 128GB Polar'
+    tab_11_c = 'Tablet Lenovo Idea Tab 11" 8GB 128GB 90Hz UFS 2.2'
+    tab_11_5g = 'Tablet Lenovo Idea Tab 11" 8GB 128GB 5G'
+    tab_plus = 'Tablet Lenovo Idea Tab Plus 12.1" Touch 8GB 256GB MediaTek Dimensity 6400'
+
+    assert build_structured_match_key(tab_11_a, "Lenovo", category="tablets") == (
+        build_structured_match_key(tab_11_b, "Lenovo", category="tablets")
+    ) == (
+        build_structured_match_key(tab_11_c, "Lenovo", category="tablets")
+    )
+    assert build_structured_match_key(tab_11_a, "Lenovo", category="tablets") != (
+        build_structured_match_key(tab_11_5g, "Lenovo", category="tablets")
+    )
+    assert are_listings_variant_compatible(
+        extract_variant_profile(tab_11_a, category="tablets", brand="Lenovo"),
+        extract_variant_profile(tab_plus, category="tablets", brand="Lenovo"),
+    ) is False
+    assert are_listings_variant_compatible(
+        extract_variant_profile(tab_plus, category="tablets", brand="Lenovo"),
+        extract_variant_profile(tab_pro_wong, category="tablets", brand="Lenovo"),
+    ) is False
+
+    # 3. Laptops NUNCA pierden su procesador (Intel Core i5 vs i7, Ryzen 5 vs Ryzen 7)
+    lap_i5 = 'Laptop Lenovo IdeaPad Slim 3 15.6" Intel Core i5 16GB 512GB'
+    lap_i7 = 'Laptop Lenovo IdeaPad Slim 3 15.6" Intel Core i7 16GB 512GB'
+    lap_r5 = 'Laptop Acer Aspire 5 15.6" AMD Ryzen 5 16GB 512GB'
+    lap_r7 = 'Laptop Acer Aspire 5 15.6" AMD Ryzen 7 16GB 512GB'
+    assert build_model_core_key(lap_i5, "Lenovo", category="laptops") != build_model_core_key(lap_i7, "Lenovo", category="laptops")
+    assert build_structured_match_key(lap_i5, "Lenovo", category="laptops") != build_structured_match_key(lap_i7, "Lenovo", category="laptops")
+    assert are_listings_variant_compatible(
+        extract_variant_profile(lap_i5, category="laptops", brand="Lenovo"),
+        extract_variant_profile(lap_i7, category="laptops", brand="Lenovo"),
+    ) is False
+    assert build_canonical_product_signature(lap_r5, "Acer", category="laptops") != build_canonical_product_signature(
+        lap_r7, "Acer", category="laptops"
+    )
+    assert are_listings_variant_compatible(
+        extract_variant_profile(lap_r5, category="laptops", brand="Acer"),
+        extract_variant_profile(lap_r7, category="laptops", brand="Acer"),
+    ) is False
+
+
+@pytest.mark.asyncio
+async def test_promoter_tablet_unambiguous_ram_consolidation_and_pixel_speaker_migration(tmp_path):
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.orm import selectinload
+
+    from app.collectors.catalog_promoter import promote_store_listings, reclassify_stored_categories
+    from app.core.database import Base
+    from app.models.entities import ProductEntity, StoreListing
+
+    db_file = tmp_path / "tablets_audio_promoter.db"
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    SessionMaker = async_sessionmaker(bind=test_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with SessionMaker() as session:
+        legacy_speaker = ProductEntity(
+            id="auto_legacy_lg_xl7t_pixel_art",
+            title="LG Parlante XBOOM XL7T 250W Bluetooth IPX4 Pixel Art",
+            category="Smartphones",
+            brand="LG",
+            best_price=1499.0,
+            original_price=1999.0,
+            best_store_name="Falabella",
+            best_store_url="https://www.falabella.com.pe/falabella-pe/product/9501/lg-xboom-xl7t",
+            discount_percentage=25,
+            available_stores_count=1,
+            image_url="https://media.falabella.com.pe/9501.jpg",
+        )
+        session.add(legacy_speaker)
+
+        session.add_all(
+            [
+                # A) Parlantes con 'Pixel Art' / 'Pixel' mal guardados en celulares -> migración a audio/Audio
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_XL7T",
+                    category="celulares",
+                    title="LG Parlante XBOOM XL7T 250W Bluetooth IPX4 Pixel Art",
+                    brand="LG",
+                    price=1499.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9501/lg-xboom-xl7t",
+                    image_url="https://media.falabella.com.pe/9501.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="hiraoka",
+                    store_sku="H_XL9T",
+                    category="celulares",
+                    title="Parlante Bluetooth LG XL9T Xboom 1000W IPX4 Pixel",
+                    brand="LG",
+                    price=1999.0,
+                    url="https://hiraoka.com.pe/parlante-lg-xl9t-pixel",
+                    image_url="https://hiraoka.com.pe/media/xl9t.jpg",
+                    in_stock=True,
+                ),
+                # B) Tablet Lenovo Idea Tab Pro 12.7" 256GB (4 variantes en 6 tiendas, Ripley sin RAM) -> 1 producto 6 tiendas
+                StoreListing(
+                    store="wong",
+                    store_sku="W_ITP",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Pro 12.7" IPS 3k 144Hz Touch 8GB 256GB MediaTek Dimensity 8300 Luna Grey',
+                    brand="Lenovo",
+                    price=1799.0,
+                    url="https://www.wong.pe/tablet-lenovo-idea-tab-pro/p",
+                    image_url="https://www.wong.pe/media/itp.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="tottus",
+                    store_sku="T_ITP",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Pro 12.7" 3K 144HZ 8GB 256GB',
+                    brand="Lenovo",
+                    price=1749.0,
+                    url="https://www.tottus.com.pe/tottus-pe/articulo/9502/idea-tab-pro",
+                    image_url="https://media.falabella.com.pe/9502.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="ripley",
+                    store_sku="R_ITP",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Pro 12.7" 256GB Gris',
+                    brand="Lenovo",
+                    price=1729.0,
+                    url="https://simple.ripley.com.pe/tablet-lenovo-idea-tab-pro-127-256gb-2009502p",
+                    image_url="https://rimage.ripley.com.pe/9502.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="hiraoka",
+                    store_sku="H_ITP",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Pro 12.7" 8GB RAM 256GB Almacenamiento Wi-Fi',
+                    brand="Lenovo",
+                    price=1699.0,
+                    url="https://hiraoka.com.pe/tablet-lenovo-idea-tab-pro-256",
+                    image_url="https://hiraoka.com.pe/media/itp.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="curacao",
+                    store_sku="C_ITP",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Pro 12.7" 8GB 256GB 144Hz',
+                    brand="Lenovo",
+                    price=1759.0,
+                    url="https://www.lacuracao.pe/tablet-lenovo-idea-tab-pro.html",
+                    image_url="https://www.lacuracao.pe/media/itp.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="efe",
+                    store_sku="E_ITP",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Pro 12.7" 8GB RAM 256GB Touch Wi-Fi',
+                    brand="Lenovo",
+                    price=1769.0,
+                    url="https://www.efe.com.pe/tablet-lenovo-idea-tab-pro.html",
+                    image_url="https://www.efe.com.pe/media/itp.jpg",
+                    in_stock=True,
+                ),
+                # C) Tablet Lenovo Idea Tab Plus 12.1" 8GB 256GB (3 variantes en 6 tiendas) -> 1 producto 6 tiendas
+                StoreListing(
+                    store="ripley",
+                    store_sku="R_ITPL",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Plus 12.1" 8GB 256GB Wi-Fi',
+                    brand="Lenovo",
+                    price=1399.0,
+                    url="https://simple.ripley.com.pe/tablet-lenovo-idea-tab-plus-2009503p",
+                    image_url="https://rimage.ripley.com.pe/9503.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="tottus",
+                    store_sku="T_ITPL",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Plus 12.1" 8GB RAM 256GB Storm Grey',
+                    brand="Lenovo",
+                    price=1429.0,
+                    url="https://www.tottus.com.pe/tottus-pe/articulo/9503/idea-tab-plus",
+                    image_url="https://media.falabella.com.pe/9503.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_ITPL",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Plus 12.1" Touch 8GB 256GB MediaTek Dimensity 6400',
+                    brand="Lenovo",
+                    price=1349.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9503/idea-tab-plus",
+                    image_url="https://media.falabella.com.pe/9503f.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="hiraoka",
+                    store_sku="H_ITPL",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Plus 12.1" 256GB 8GB RAM',
+                    brand="Lenovo",
+                    price=1379.0,
+                    url="https://hiraoka.com.pe/tablet-lenovo-idea-tab-plus",
+                    image_url="https://hiraoka.com.pe/media/itpl.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="curacao",
+                    store_sku="C_ITPL",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Plus 12.1" 8GB 256GB 90Hz Wi-Fi',
+                    brand="Lenovo",
+                    price=1409.0,
+                    url="https://www.lacuracao.pe/tablet-lenovo-idea-tab-plus.html",
+                    image_url="https://www.lacuracao.pe/media/itpl.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="efe",
+                    store_sku="E_ITPL",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab Plus 12.1" 8GB 256GB UFS 2.2',
+                    brand="Lenovo",
+                    price=1419.0,
+                    url="https://www.efe.com.pe/tablet-lenovo-idea-tab-plus.html",
+                    image_url="https://www.efe.com.pe/media/itpl.jpg",
+                    in_stock=True,
+                ),
+                # D) Tablet Lenovo Idea Tab 11" 8GB 128GB Wi-Fi (3 tiendas) + variante 5G separada
+                StoreListing(
+                    store="tottus",
+                    store_sku="T_IT11",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab 11" 8GB 128GB Wi-Fi',
+                    brand="Lenovo",
+                    price=899.0,
+                    url="https://www.tottus.com.pe/tottus-pe/articulo/9504/idea-tab-11",
+                    image_url="https://media.falabella.com.pe/9504.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="wong",
+                    store_sku="W_IT11",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab 11" 8GB 128GB Polar',
+                    brand="Lenovo",
+                    price=929.0,
+                    url="https://www.wong.pe/tablet-lenovo-idea-tab-11/p",
+                    image_url="https://www.wong.pe/media/it11.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="curacao",
+                    store_sku="C_IT11",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab 11" 8GB 128GB 90Hz UFS 2.2',
+                    brand="Lenovo",
+                    price=879.0,
+                    url="https://www.lacuracao.pe/tablet-lenovo-idea-tab-11.html",
+                    image_url="https://www.lacuracao.pe/media/it11.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="efe",
+                    store_sku="E_IT11_5G",
+                    category="tablets",
+                    title='Tablet Lenovo Idea Tab 11" 8GB 128GB 5G',
+                    brand="Lenovo",
+                    price=1099.0,
+                    url="https://www.efe.com.pe/tablet-lenovo-idea-tab-11-5g.html",
+                    image_url="https://www.efe.com.pe/media/it11_5g.jpg",
+                    in_stock=True,
+                ),
+                # E) Ambigüedad real de RAM en tablets (4GB vs 8GB + ficha sin RAM) -> NUNCA adivinar
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_AMB_NORAM",
+                    category="tablets",
+                    title='Tablet Lenovo IdeaPad Duet 10.1" 128GB',
+                    brand="Lenovo",
+                    price=799.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9505/duet-128",
+                    image_url="https://media.falabella.com.pe/9505.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="ripley",
+                    store_sku="R_AMB_4GB",
+                    category="tablets",
+                    title='Tablet Lenovo IdeaPad Duet 10.1" 4GB 128GB',
+                    brand="Lenovo",
+                    price=749.0,
+                    url="https://simple.ripley.com.pe/tablet-duet-4gb-2009505p",
+                    image_url="https://rimage.ripley.com.pe/9505a.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="hiraoka",
+                    store_sku="H_AMB_8GB",
+                    category="tablets",
+                    title='Tablet Lenovo IdeaPad Duet 10.1" 8GB 128GB',
+                    brand="Lenovo",
+                    price=899.0,
+                    url="https://hiraoka.com.pe/tablet-duet-8gb",
+                    image_url="https://hiraoka.com.pe/media/9505b.jpg",
+                    in_stock=True,
+                ),
+                # F) Laptops con Intel Core i5 vs i7 -> NO se fusionan
+                StoreListing(
+                    store="hiraoka",
+                    store_sku="H_LAP_I5",
+                    category="laptops",
+                    title='Laptop Lenovo IdeaPad Slim 3 15.6" Intel Core i5 16GB 512GB',
+                    brand="Lenovo",
+                    price=2199.0,
+                    url="https://hiraoka.com.pe/lenovo-slim3-i5",
+                    image_url="https://hiraoka.com.pe/media/i5.jpg",
+                    in_stock=True,
+                ),
+                StoreListing(
+                    store="falabella",
+                    store_sku="F_LAP_I7",
+                    category="laptops",
+                    title='Laptop Lenovo IdeaPad Slim 3 15.6" Intel Core i7 16GB 512GB',
+                    brand="Lenovo",
+                    price=2699.0,
+                    url="https://www.falabella.com.pe/falabella-pe/product/9506/slim3-i7",
+                    image_url="https://media.falabella.com.pe/i7.jpg",
+                    in_stock=True,
+                ),
+            ]
+        )
+        await session.commit()
+
+        reclass_res = await reclassify_stored_categories(session)
+        assert reclass_res["listings_updated"] >= 2
+        assert reclass_res["products_updated"] == 1
+        await session.refresh(legacy_speaker)
+        assert legacy_speaker.category == "Audio"
+
+        await promote_store_listings(session)
+        products = (
+            await session.execute(
+                select(ProductEntity).options(selectinload(ProductEntity.store_offers))
+            )
+        ).scalars().all()
+
+        def _offers_set(prod):
+            return {(o.store_id, o.price) for o in prod.store_offers}
+
+        # Parlantes pixel art migrados a Audio y nunca en Smartphones
+        p_xl7t = next(p for p in products if ("falabella", 1499.0) in _offers_set(p))
+        p_xl9t = next(p for p in products if ("hiraoka", 1999.0) in _offers_set(p))
+        assert p_xl7t.category == "Audio"
+        assert p_xl9t.category == "Audio"
+
+        # Idea Tab Pro 12.7" 256GB -> 1 solo producto con las 6 tiendas (incluyendo Ripley sin RAM)
+        p_pro = next(p for p in products if ("wong", 1799.0) in _offers_set(p))
+        assert p_pro.category == "Tablets"
+        assert p_pro.available_stores_count == 6
+        assert _offers_set(p_pro) == {
+            ("wong", 1799.0),
+            ("tottus", 1749.0),
+            ("ripley", 1729.0),
+            ("hiraoka", 1699.0),
+            ("curacao", 1759.0),
+            ("efe", 1769.0),
+        }
+
+        # Idea Tab Plus 12.1" 8GB 256GB -> 1 solo producto con las 6 tiendas
+        p_plus = next(p for p in products if ("falabella", 1349.0) in _offers_set(p))
+        assert p_plus.category == "Tablets"
+        assert p_plus.id != p_pro.id
+        assert p_plus.available_stores_count == 6
+        assert _offers_set(p_plus) == {
+            ("ripley", 1399.0),
+            ("tottus", 1429.0),
+            ("falabella", 1349.0),
+            ("hiraoka", 1379.0),
+            ("curacao", 1409.0),
+            ("efe", 1419.0),
+        }
+
+        # Idea Tab 11" 8GB 128GB Wi-Fi (3 tiendas) separado de 5G (efe) y de Plus/Pro
+        p_11_wifi = next(p for p in products if ("curacao", 879.0) in _offers_set(p))
+        p_11_5g = next(p for p in products if ("efe", 1099.0) in _offers_set(p))
+        assert p_11_wifi.id not in {p_pro.id, p_plus.id, p_11_5g.id}
+        assert _offers_set(p_11_wifi) == {("tottus", 899.0), ("wong", 929.0), ("curacao", 879.0)}
+        assert _offers_set(p_11_5g) == {("efe", 1099.0)}
+
+        # Ambigüedad real 4GB vs 8GB en Tablets -> 3 productos separados
+        p_amb_noram = next(p for p in products if ("falabella", 799.0) in _offers_set(p))
+        p_amb_4 = next(p for p in products if ("ripley", 749.0) in _offers_set(p))
+        p_amb_8 = next(p for p in products if ("hiraoka", 899.0) in _offers_set(p))
+        assert len({p_amb_noram.id, p_amb_4.id, p_amb_8.id}) == 3
+
+        # Laptops i5 vs i7 permanecen separados
+        p_i5 = next(p for p in products if ("hiraoka", 2199.0) in _offers_set(p))
+        p_i7 = next(p for p in products if ("falabella", 2699.0) in _offers_set(p))
+        assert p_i5.id != p_i7.id
+
+    await test_engine.dispose()
+
+
 
 
 

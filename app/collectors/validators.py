@@ -23,6 +23,7 @@ from app.collectors.color_stripper import strip_color_tokens
 from app.collectors.tech_normalizer import (
     DEFAULT_NEUTRAL_TOKENS,
     _strip_gpu_vram_tokens,
+    _strip_mobile_soc_phrases,
     evaluate_strict_guardrails,
     expand_retail_abbreviations,
     extract_product_codes,
@@ -288,7 +289,11 @@ def extract_critical_model_tokens(canonical_title: str) -> Tuple[List[str], Opti
             critical_tokens.append(w)
 
     # 3. Extraer números exactos de generación y códigos alfanuméricos de modelo
-    cleaned_for_gen = re.sub(r"\b\d+(?:gb|tb|mb|mp|mah|hz|w)\b", " ", norm)
+    soc_source = norm
+    if not any(w in norm for w in ("laptop", "notebook", "macbook", "ultrabook", "chromebook", "all in one")):
+        soc_source = _strip_mobile_soc_phrases(norm)
+    cleaned_for_gen = re.sub(r"\b\d+(?:gb|tb|mb|mp|mah|hz|w)\b", " ", soc_source)
+    cleaned_for_gen = re.sub(r"\b(?:2\.5k|2k|3k)\b", " ", cleaned_for_gen)
     cleaned_for_gen = re.sub(r"\b[45]g\b", " ", cleaned_for_gen)
     cleaned_for_gen = re.sub(r"\b\d+\.\d+\b", " ", cleaned_for_gen)
 

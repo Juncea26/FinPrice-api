@@ -72,6 +72,7 @@ COMMERCIAL_SCREEN_GROUPS: Tuple[Set[str], ...] = (
     {"8.7", "8.8"},
     {"10.1"},
     {"10.8", "10.9", "11", "11.0"},
+    {"12.1"},
     {"12.4", "12.7", "12.9"},
     {"13", "13.0", "13.3", "13.6"},
     {"14", "14.0", "14.2"},
@@ -81,7 +82,7 @@ COMMERCIAL_SCREEN_GROUPS: Tuple[Set[str], ...] = (
 )
 
 ALL_TABLET_LAPTOP_SCREEN_SIZES: Set[str] = {
-    "8.3", "8.7", "10.1", "10.9", "11", "12.4", "12.7", "12.9",
+    "8.3", "8.7", "10.1", "10.9", "11", "12.1", "12.4", "12.7", "12.9",
     "13", "13.3", "13.6", "14", "15", "15.3", "15.6", "16", "17",
 }
 
@@ -2408,8 +2409,11 @@ _GLOBAL_SIGNATURE_FILLER_TOKENS: Set[str] = COLOR_NEUTRAL_TOKENS | {
 _CATEGORY_SIGNATURE_FILLER_TOKENS: Dict[str, Set[str]] = {
     "celulares": {
         "celular", "celulares", "smartphone", "smartphones", "movil", "telefono",
-        "5g", "4g", "lte", "chip", "procesador", "amoled", "oled", "ips", "fhd", "hd",
-        "ram", "rom", "ssd", "bundle",
+        "5g", "4g", "lte", "chip", "procesador", "amoled", "oled", "ips", "lcd",
+        "tft", "pls", "ltpo", "fhd", "hd", "2k", "3k", "2.5k", "touch", "tactil",
+        "ufs", "emmc", "lpddr4x", "lpddr5", "lpddr5x", "wifi", "wi", "fi",
+        "bluetooth", "bt", "octa", "core", "ram", "rom", "ssd", "bundle",
+        "60hz", "90hz", "120hz", "144hz", "165hz",
     },
     "laptops": {
         "laptop", "laptops", "notebook", "notebooks", "portatil", "gamer", "gaming",
@@ -2418,8 +2422,11 @@ _CATEGORY_SIGNATURE_FILLER_TOKENS: Dict[str, Set[str]] = {
         "qualcomm", "lpddr5", "lpddr4x", "ddr4", "ddr5", "by", "games", "lenvo",
     },
     "tablets": {
-        "tablet", "tablets", "tableta", "wifi", "wi", "fi", "wlan", "wuxga", "fhd",
-        "hd", "ips", "ufs", "emmc", "octa", "core", "mediatek", "helio", "qualcomm",
+        "tablet", "tablets", "tableta", "wifi", "wi", "fi", "wlan", "wuxga",
+        "fhd", "qhd", "hd", "2k", "3k", "2.5k", "ips", "lcd", "amoled", "oled",
+        "tft", "pls", "ltpo", "touch", "tactil", "ufs", "emmc", "lpddr4x",
+        "lpddr5", "lpddr5x", "octa", "core", "bluetooth", "bt", "60hz", "90hz",
+        "120hz", "144hz", "165hz", "ram", "rom",
     },
     "televisores": {
         "tv", "televisor", "televisores", "smart", "ai", "thinq", "dolby", "atmos",
@@ -2719,6 +2726,49 @@ def _extract_storage_medium(raw_text: str, category: str) -> Dict[str, Optional[
     return {"medium": medium, "interface": interface}
 
 
+_MOBILE_SOC_PATTERNS: Tuple[str, ...] = (
+    r"\b(?:mediatek\s+)?dimensity\s+\d{3,4}[a-z]?\b",
+    r"\b(?:mediatek\s+)?helio\s+[a-z]\d{1,3}[a-z]?\b",
+    r"\bmediatek\b",
+    r"\b(?:qualcomm\s+)?snapdragon\s+[a-z0-9]{1,4}\s+gen\s*\d+\b",
+    r"\b(?:qualcomm\s+)?snapdragon\s+\d{3,4}[a-z]?(?:\s*gen\s*\d+)?\b",
+    r"\b(?:qualcomm|snapdragon)\b",
+    r"\bexynos\s*\d{3,4}[a-z]?\b",
+    r"\bexynos\b",
+    r"\bunisoc\s+[a-z0-9]{2,8}\b",
+    r"\bunisoc\b",
+    r"\bkirin\s*\d{3,4}[a-z]?\b",
+    r"\bkirin\b",
+)
+
+_MOBILE_MARKETING_NOISE_PATTERNS: Tuple[str, ...] = (
+    r"\bufs\s*\d+(?:\.\d+)?\b",
+    r"\b(?:ufs|emmc|lpddr\d[a-z]*|ddr\d[a-z]*)\b",
+    r"\b(?:60|90|120|144|165)\s*hz\b",
+    r"\b(?:fhd|qhd|wqhd|hd)\+(?!\w)",
+    r"\b(?:2\.5k|2k|3k|wuxga|fhd|qhd|hd)\b",
+    r"\b(?:super\s+amoled|dynamic\s+amoled(?:\s*2x)?|amoled|oled|ips|lcd|tft|pls|ltpo)\b",
+    r"\b(?:touch|tactil|octa[\s\-]*core|quad[\s\-]*core|deca[\s\-]*core|hexa[\s\-]*core)\b",
+    r"\b(?:wi[\s\-]?fi(?:\s*(?:5|6e|6|7))?|bluetooth|bt|libre|desbloquead[oa])\b",
+)
+
+
+def _strip_mobile_soc_phrases(text: str) -> str:
+    """Elimina menciones de SoC/chipset móvil (solo para `celulares` y `tablets`, nunca laptops)."""
+    out = text
+    for pat in _MOBILE_SOC_PATTERNS:
+        out = re.sub(pat, " ", out, flags=re.IGNORECASE)
+    return out
+
+
+def _strip_mobile_marketing_noise(text: str) -> str:
+    """Elimina tokens descriptivos de pantalla/memoria/conectividad en `celulares` y `tablets`."""
+    out = text
+    for pat in _MOBILE_MARKETING_NOISE_PATTERNS:
+        out = re.sub(pat, " ", out, flags=re.IGNORECASE)
+    return out
+
+
 def _normalize_optional_subbrand_prefixes(
     text: str,
     brand: str = "",
@@ -2806,9 +2856,11 @@ def _preprocess_canonical_text(raw_text: str, category: str = "", brand: str = "
         out = re.sub(r"\b[567]\.\d{1,2}\s*(?:\"|''|pulgadas|pulg|inch|inches)?\b", " ", out)
         out = re.sub(r"\breno\s*(\d{1,2})\b", r"reno \1", out)
         out = re.sub(r"\bxiaomi\s+note\s+(1[4-9])\b", r"xiaomi redmi note \1", out)
+        out = _strip_mobile_marketing_noise(_strip_mobile_soc_phrases(out))
     elif cat_low == "tablets":
         out = re.sub(r"\bsamsung\s+(?:tablet\s+)?(?:galaxy\s+)?tab\s+", "samsung tab ", out)
         out = re.sub(r"\bsamsung\s+(?:tablet\s+)?(s\d{1,2}\s+(?:lite|fe|plus|ultra))\b", r"samsung tab \1", out)
+        out = _strip_mobile_marketing_noise(_strip_mobile_soc_phrases(out))
     elif cat_low == "audifonos":
         out = re.sub(r"\bnoise\s+cancelling\b", "anc", out)
 
@@ -3172,8 +3224,12 @@ def extract_variant_profile(
     watch_tier = {t for t in ("ultra", "se", "classic", "active", "gt", "fit", "fe") if _word_in_text(t, norm_text)} if is_watch else set()
 
     tablet_cellular: Optional[bool] = None
+    tablet_screen_group: Optional[Tuple[str, ...]] = None
     if cat_low == "tablets":
         tablet_cellular = any(_word_in_text(w, norm_text) for w in ("cellular", "lte", "5g", "4g"))
+        tab_in = extract_screen_inches_from_text(clean_title)
+        if tab_in is not None:
+            tablet_screen_group = tuple(sorted(_get_tablet_laptop_screen_group(tab_in)))
 
     phone_net: Optional[str] = None
     if cat_low == "celulares":
@@ -3222,6 +3278,7 @@ def extract_variant_profile(
         "watch_conn": watch_conn,
         "watch_tier": watch_tier,
         "tablet_cellular": tablet_cellular,
+        "tablet_screen_group": tablet_screen_group,
         "phone_net": phone_net,
         "console": console_prof,
         "speaker_watt": speaker_watt,
@@ -3349,10 +3406,13 @@ def are_listings_variant_compatible(prof_a: Dict[str, Any], prof_b: Dict[str, An
     if sm_a.get("interface") and sm_b.get("interface") and sm_a["interface"] != sm_b["interface"]:
         return False
 
-    # 9. Conectividad tablet/smartphone y CPU/GPU
+    # 9. Conectividad tablet/smartphone, grupo de pantalla tablet y CPU/GPU
     if prof_a.get("tablet_cellular") is not None and prof_b.get("tablet_cellular") is not None:
         if prof_a["tablet_cellular"] != prof_b["tablet_cellular"]:
             return False
+    ts_a, ts_b = prof_a.get("tablet_screen_group"), prof_b.get("tablet_screen_group")
+    if ts_a and ts_b and ts_a != ts_b:
+        return False
     if prof_a.get("phone_net") and prof_b.get("phone_net") and prof_a["phone_net"] != prof_b["phone_net"]:
         return False
 
@@ -3558,7 +3618,7 @@ _STRICT_TECH_WHITELIST_RE = re.compile(
     r"consola|playstation|ps5|ps4|xbox|nintendo\s+switch|switch\s+(?:2|oled|lite)|steam\s+deck|rog\s+ally|legion\s+go|dualsense|dualshock|joy[\s\-]?con|mando\s+(?:ps5|xbox|switch|gamer|inalambrico)|"
     r"monitor|ultragear|odyssey|zenscreen|proart|proyector|projector|videoproyector|"
     r"audifono|audifonos|auricular|auriculares|airpods|freebuds|earbuds|earphone|headphone|headset|wh[\s\-]?\d{3,4}\w*|wf[\s\-]?\d{3,4}\w*|"
-    r"smartwatch|reloj\s+inteligente|apple\s+watch|redmi\s+watch|xiaomi\s+watch|huawei\s+watch|honor\s+watch|moto\s+watch|watch\s+fit|watch\s+gt|watch\s+\d+|garmin|amazfit|mi\s+band|smart\s*band|fitbit|"
+    r"smartwatch|reloj\s+inteligente|pulsera\s+inteligente|apple\s+watch|redmi\s+watch|xiaomi\s+watch|huawei\s+watch|honor\s+watch|moto\s+watch|watch\s+fit|watch\s+gt|watch\s+\d+|garmin|amazfit|mi\s+band|smart\s*band|fitbit|"
     r"parlante|parlantes|soundbar|barra\s+de\s+sonido|minicomponente|torre\s+de\s+sonido|subwoofer|tornamesa|microfono|speaker|altavoz|bocina|"
     r"camara|gopro|instax|osmo|dron|drone|dji|webcam|camara\s+web|lente|gimbal|"
     r"disco\s+(?:duro|externo|solido)|estado\s+solido|ssd|hdd|nvme|memoria\s+usb|pendrive|flash\s+drive|micro\s*sd|sdxc|sdhc|tarjeta\s+de\s+memoria|"
