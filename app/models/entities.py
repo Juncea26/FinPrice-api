@@ -367,11 +367,21 @@ class PaymentTransaction(Base):
     amount_pen = Column(Float, nullable=False)
     currency = Column(String(10), nullable=False, default="PEN")
     status = Column(String(20), nullable=False)
+    external_id = Column(String(120), nullable=True, index=True)
     external_reference = Column(String(255), nullable=True, index=True)
+    idempotency_key = Column(String(128), nullable=True, index=True)
     metadata_json = Column(Text, nullable=False, default="{}")
     created_at = Column(DateTime, nullable=False, default=utc_now_naive)
 
+    __table_args__ = (
+        Index("ix_payment_transactions_user_idempotency", "user_id", "idempotency_key"),
+    )
+
     user = relationship("User", back_populates="payment_transactions")
+
+    @property
+    def amount(self) -> float:
+        return self.amount_pen
 
 
 class SubscriptionFeedback(Base):

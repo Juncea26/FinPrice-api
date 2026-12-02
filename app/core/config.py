@@ -9,6 +9,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 load_dotenv()
 
+# Constantes fijas e inmutables en servidor para Plan Pro (NUNCA confiar en monto del cliente)
+PRO_PLAN_AMOUNT_PEN: str = "30.00"
+PRO_PLAN_AMOUNT_FLOAT: float = 30.0
+PRO_PLAN_CURRENCY: str = "PEN"
+PRO_PLAN_DURATION_DAYS: int = 30
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -40,6 +46,11 @@ class Settings(BaseSettings):
 
     # Notificaciones Push (Firebase Cloud Messaging HTTP v1 API)
     FIREBASE_SERVICE_ACCOUNT_JSON: str = ""
+
+    # Pagos Mercado Pago Checkout API (Orders API v1)
+    MERCADOPAGO_PUBLIC_KEY: str = ""
+    MERCADOPAGO_ACCESS_TOKEN: str = ""
+    MERCADOPAGO_WEBHOOK_SECRET: str = ""
 
     # Base de datos asíncrona real (lee de variable de entorno o .env, fallback a SQLite local)
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./finprice.db")
@@ -91,6 +102,18 @@ class Settings(BaseSettings):
     @field_validator("FIREBASE_SERVICE_ACCOUNT_JSON", mode="before")
     @classmethod
     def parse_firebase_service_account_json(cls, v: Optional[str]) -> str:
+        if v is None:
+            return ""
+        return str(v).strip()
+
+    @field_validator(
+        "MERCADOPAGO_PUBLIC_KEY",
+        "MERCADOPAGO_ACCESS_TOKEN",
+        "MERCADOPAGO_WEBHOOK_SECRET",
+        mode="before",
+    )
+    @classmethod
+    def parse_mercadopago_strings(cls, v: Optional[str]) -> str:
         if v is None:
             return ""
         return str(v).strip()
@@ -172,6 +195,25 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT.lower() == "production"
+
+    @property
+    def PRO_PLAN_AMOUNT_PEN(self) -> str:
+        return PRO_PLAN_AMOUNT_PEN
+
+    @property
+    def PRO_PLAN_DURATION_DAYS(self) -> int:
+        return PRO_PLAN_DURATION_DAYS
+
+    @property
+    def mercadopago_configured(self) -> bool:
+        return bool(self.MERCADOPAGO_PUBLIC_KEY and self.MERCADOPAGO_ACCESS_TOKEN)
+
+    @property
+    def mercadopago_is_sandbox(self) -> bool:
+        return (
+            self.MERCADOPAGO_PUBLIC_KEY.upper().startswith("TEST-")
+            or self.MERCADOPAGO_ACCESS_TOKEN.upper().startswith("TEST-")
+        )
 
 
 settings = Settings()

@@ -38,6 +38,12 @@ FCM_TEST_USER_5M_WINDOW = 5 * 60
 FCM_TEST_IP_15M_LIMIT = 10
 FCM_TEST_IP_15M_WINDOW = 15 * 60
 
+# Límites estrictos de intentos de pago Checkout Pro por usuario e IP
+PAYMENT_CHECKOUT_USER_10M_LIMIT = 5
+PAYMENT_CHECKOUT_USER_10M_WINDOW = 10 * 60
+PAYMENT_CHECKOUT_IP_15M_LIMIT = 15
+PAYMENT_CHECKOUT_IP_15M_WINDOW = 15 * 60
+
 
 def _parse_valid_ip(raw: Optional[str]) -> Optional[str]:
     """Valida una IP IPv4/IPv6 (removiendo puerto opcional) y retorna su forma canónica."""
@@ -372,6 +378,25 @@ def enforce_fcm_test_rate_limit(client_ip: str, user_id: str) -> None:
     rules = (
         (f"fcm_test:user_5m:{user_id}", FCM_TEST_USER_5M_LIMIT, FCM_TEST_USER_5M_WINDOW),
         (f"fcm_test:ip_15m:{client_ip}", FCM_TEST_IP_15M_LIMIT, FCM_TEST_IP_15M_WINDOW),
+    )
+    allowed, retry_after = auth_rate_limiter.check_and_record_many(rules)
+    if not allowed:
+        raise_rate_limit_exceeded(retry_after)
+
+
+def enforce_payment_checkout_rate_limit(client_ip: str, user_id: str) -> None:
+    """Aplica límite estricto para POST /api/v1/payments/checkout (5/usuario/10m y 15/IP/15m)."""
+    rules = (
+        (
+            f"payment_checkout:user_10m:{user_id}",
+            PAYMENT_CHECKOUT_USER_10M_LIMIT,
+            PAYMENT_CHECKOUT_USER_10M_WINDOW,
+        ),
+        (
+            f"payment_checkout:ip_15m:{client_ip}",
+            PAYMENT_CHECKOUT_IP_15M_LIMIT,
+            PAYMENT_CHECKOUT_IP_15M_WINDOW,
+        ),
     )
     allowed, retry_after = auth_rate_limiter.check_and_record_many(rules)
     if not allowed:

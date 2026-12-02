@@ -288,8 +288,20 @@ def _ensure_new_columns(sync_conn) -> None:
         sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_subscriptions_user_id ON subscriptions (user_id)"))
 
     if "payment_transactions" in existing_tables:
+        pt_cols = {c["name"] for c in inspector.get_columns("payment_transactions")}
+        if dialect_name == "sqlite":
+            if "external_id" not in pt_cols:
+                sync_conn.execute(text("ALTER TABLE payment_transactions ADD COLUMN external_id VARCHAR(120)"))
+            if "idempotency_key" not in pt_cols:
+                sync_conn.execute(text("ALTER TABLE payment_transactions ADD COLUMN idempotency_key VARCHAR(128)"))
+        else:
+            sync_conn.execute(text("ALTER TABLE payment_transactions ADD COLUMN IF NOT EXISTS external_id VARCHAR(120)"))
+            sync_conn.execute(text("ALTER TABLE payment_transactions ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)"))
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_payment_transactions_user_id ON payment_transactions (user_id)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_payment_transactions_external_id ON payment_transactions (external_id)"))
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_payment_transactions_external_reference ON payment_transactions (external_reference)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_payment_transactions_idempotency_key ON payment_transactions (idempotency_key)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_payment_transactions_user_idempotency ON payment_transactions (user_id, idempotency_key)"))
 
     if "subscription_feedback" in existing_tables:
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_subscription_feedback_user_id ON subscription_feedback (user_id)"))

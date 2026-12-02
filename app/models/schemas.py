@@ -3,8 +3,9 @@ Esquemas Pydantic v2 en camelCase estricto alineados con el dominio móvil
 y esquemas de retrocompatibilidad para /products.
 """
 import re
-from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+from typing import Any, Dict, List, Literal, Optional
+import uuid
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
 
@@ -663,4 +664,210 @@ class FcmTestResponseSchema(BaseModel):
     failed_count: int
     unregistered_removed: int
     message: str
+
+
+# ==============================================================================
+# PAGOS PLAN PRO - MERCADO PAGO CHECKOUT API (PCI-SAFE, SNAKE_CASE ESTRICTO)
+# ==============================================================================
+
+_PCI_FORBIDDEN_FIELDS = frozenset(
+    {
+        "card_number",
+        "cardnumber",
+        "pan",
+        "cvv",
+        "cvc",
+        "security_code",
+        "securitycode",
+        "expiration_month",
+        "expiration_year",
+        "exp_month",
+        "exp_year",
+        "expiry",
+        "otp",
+        "yape_otp",
+        "otp_code",
+    }
+)
+_CLIENT_AMOUNT_FORBIDDEN_FIELDS = frozenset(
+    {
+        "amount",
+        "total_amount",
+        "price",
+        "plan_pro_price",
+        "amount_pen",
+    }
+)
+_PAYMENT_METHOD_ID_PATTERN = re.compile(r"^[a-z0-9_]{2,32}$")
+_DOC_TYPE_PATTERN = re.compile(r"^[A-Z0-9_]{2,20}$")
+_SCHEMA_CONTROL_CHAR_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class PaymentConfigResponseSchema(BaseModel):
+    provider: str = "mercadopago"
+    public_key: str = ""
+    plan_pro_price: float = 30.0
+    currency: str = "PEN"
+    duration_days: int = 30
+    configured: bool = False
+    is_sandbox: bool = False
+
+
+class PaymentCheckoutRequestSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(..., min_length=8, max_length=256)
+    payment_method: Literal["card", "yape"]
+    payment_method_id: Optional[str] = Field(default=None, max_length=32)
+    payment_type_id: Optional[Literal["credit_card", "debit_card", "prepaid_card"]] = None
+    installments: int = Field(default=1, ge=1, le=12)
+    payer_doc_type: Optional[str] = Field(default="DNI", max_length=20)
+    payer_doc_number: Optional[str] = Field(default=None, max_length=30)
+    idempotency_key: str = Field(..., min_length=8, max_length=128)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_pci_sensitive_and_amount_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            normalized_keys = {str(k).strip().lower() for k in data.keys()}
+            if normalized_keys & _PCI_FORBIDDEN_FIELDS:
+                raise ValueError(
+                    "Por seguridad PCI-DSS, no envíes datos de tarjeta, CVV ni OTP al servidor; "
+                    "utiliza únicamente el token de un solo uso."
+                )
+            if normalized_keys & _CLIENT_AMOUNT_FORBIDDEN_FIELDS:
+                raise ValueError(
+                    "El monto del Plan Pro se fija en el servidor y no puede enviarse desde el cliente."
+                )
+        return data
+
+    @field_validator("token")
+    @classmethod
+    def validate_single_use_token(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if len(cleaned) < 8 or len(cleaned) > 256:
+            raise ValueError("El token de pago de un solo uso tiene una longitud inválida.")
+        if any(ch.isspace() for ch in cleaned) or _SCHEMA_CONTROL_CHAR_PATTERN.search(cleaned):
+            raise ValueError("El token de pago contiene caracteres inválidos.")
+        digits_only = re.sub(r"[\s\-]", "", cleaned)
+        if digits_only.isdigit() and 13 <= len(digits_only) <= 19:
+            raise ValueError(
+                "El campo 'token' no puede contener un número de tarjeta sin tokenizar."
+            )
+        return cleaned
+
+    @field_validator("payment_method_id")
+    @classmethod
+    def validate_payment_method_id(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        if not cleaned:
+            return None
+        if not _PAYMENT_METHOD_ID_PATTERN.match(cleaned):
+            raise ValueError("El identificador 'payment_method_id' es inválido.")
+        return cleaned
+
+    @field_validator("payer_doc_type")
+    @classmethod
+    def validate_payer_doc_type(cls, v: Optional[str]) -> str:
+        if v is None or not v.strip():
+            return "DNI"
+        cleaned = v.strip().upper()
+        if not _DOC_TYPE_PATTERN.match(cleaned):
+            raise ValueError("El tipo de documento del pagador es inválido.")
+        return cleaned
+
+    @field_validator("payer_doc_number")
+    @classmethod
+    def validate_payer_doc_number_chars(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if _SCHEMA_CONTROL_CHAR_PATTERN.search(cleaned):
+            raise ValueError("El número de documento del pagador contiene caracteres inválidos.")
+        return cleaned
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def validate_idempotency_uuid(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        try:
+            parsed = uuid.UUID(cleaned)
+        except (ValueError, AttributeError, TypeError):
+            raise ValueError("El campo 'idempotency_key' debe ser un UUID válido.")
+        return str(parsed)
+
+    @model_validator(mode="after")
+    def validate_method_and_payer_doc(self) -> "PaymentCheckoutRequestSchema":
+        if self.payment_method == "yape":
+            if self.payment_method_id is None:
+                self.payment_method_id = "yape"
+            elif self.payment_method_id != "yape":
+                raise ValueError("Para payment_method='yape', payment_method_id debe ser 'yape'.")
+            self.installments = 1
+        else:
+            if not self.payment_method_id:
+                raise ValueError(
+                    "Para pagos con tarjeta debes indicar payment_method_id (ej. 'visa', 'master')."
+                )
+            if self.payment_method_id == "yape":
+                raise ValueError("Usa payment_method='yape' para pagos con Yape.")
+
+        if self.payer_doc_number is not None:
+            doc_type = (self.payer_doc_type or "DNI").upper()
+            doc_num = self.payer_doc_number
+            if doc_type == "DNI":
+                if not re.match(r"^\d{8}$", doc_num):
+                    raise ValueError("El número de DNI debe tener exactamente 8 dígitos.")
+            elif doc_type == "RUC":
+                if not re.match(r"^\d{11}$", doc_num):
+                    raise ValueError("El número de RUC debe tener exactamente 11 dígitos.")
+            elif doc_type in {"CE", "PASSPORT", "PASAPORTE", "OTRO", "CARNET_EXTRANJERIA"}:
+                if not re.match(r"^[A-Za-z0-9\-]{5,20}$", doc_num):
+                    raise ValueError("El número de documento de identidad es inválido.")
+            else:
+                if not re.match(r"^[A-Za-z0-9\-]{5,30}$", doc_num):
+                    raise ValueError("El número de documento de identidad es inválido.")
+
+        return self
+
+    def __repr__(self) -> str:
+        return (
+            f"PaymentCheckoutRequestSchema(payment_method={self.payment_method!r}, "
+            f"payment_method_id={self.payment_method_id!r}, installments={self.installments!r}, "
+            f"payer_doc_type={self.payer_doc_type!r}, payer_doc_number='[REDACTED]', "
+            f"token='[REDACTED]', idempotency_key={self.idempotency_key!r})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
+class PaymentCheckoutResponseSchema(BaseModel):
+    status: Literal["approved", "rejected", "pending"]
+    status_detail: Optional[str] = None
+    message: str
+    order_id: Optional[str] = None
+    payment_id: Optional[str] = None
+    payment_method: str
+    payment_method_id: str
+    amount_pen: float = 30.0
+    currency: str = "PEN"
+    plan: str = "free"
+    has_active_pro: bool = False
+    expires_at: Optional[str] = None
+    idempotent_replay: bool = False
+
+
+class MercadoPagoWebhookResponseSchema(BaseModel):
+    received: bool = True
+    processed: bool = False
+    order_id: Optional[str] = None
+    status: Optional[str] = None
+    subscription_updated: bool = False
+    already_processed: bool = False
+    reason: Optional[str] = None
 
