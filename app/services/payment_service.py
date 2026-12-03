@@ -18,7 +18,7 @@ import hashlib
 import hmac
 import json
 import re
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Sequence
 import uuid
 
 from fastapi import HTTPException, status
@@ -64,6 +64,41 @@ _EXTERNAL_REF_PATTERN = re.compile(
 _SAFE_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_\.\-]{2,80}$")
 _HEX_SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 _LAST4_PATTERN = re.compile(r"^\d{4}$")
+_REDACT_BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+\S+")
+_REDACT_MP_KEY_PATTERN = re.compile(r"\b(?:APP_USR|TEST)-[A-Za-z0-9_\-]{6,}\b", re.IGNORECASE)
+_REDACT_TOK_PATTERN = re.compile(r"\btok_[A-Za-z0-9_\-]{6,}\b", re.IGNORECASE)
+_REDACT_PAN_PATTERN = re.compile(r"(?<!\d)(?:\d[\s\-]?){13,19}(?!\d)")
+_REDACT_CVV_PATTERN = re.compile(r"(?i)\b(cvv|cvc|security[_ ]?code)\b(\s*[:=]\s*)\d{3,4}\b")
+_REDACT_DOC_PATTERN = re.compile(r"(?i)\b(dni|ruc|doc(?:ument)?[_ ]?number)\b(\s*[:=]\s*)\d{8,11}\b")
+
+_EXPLICIT_CARD_REJECTION_CODES = frozenset(
+    {
+        "cc_rejected_insufficient_amount",
+        "insufficient_amount",
+        "cc_rejected_bad_filled_security_code",
+        "bad_filled_security_code",
+        "cc_rejected_bad_filled_date",
+        "bad_filled_date",
+        "cc_rejected_bad_filled_card_number",
+        "cc_rejected_bad_filled_other",
+        "bad_filled_card_data",
+        "expired_card",
+        "cc_rejected_call_for_authorize",
+        "required_call_for_authorize",
+        "call_for_authorize",
+        "cc_rejected_card_disabled",
+        "card_disabled",
+        "cc_rejected_duplicated_payment",
+        "duplicated_payment",
+        "cc_rejected_high_risk",
+        "high_risk",
+        "cc_rejected_blacklist",
+        "blacklist",
+        "cc_rejected_max_attempts",
+        "max_attempts_exceeded",
+        "cc_rejected_invalid_installments",
+    }
+)
 
 _APPROVED_ORDER_OR_PAYMENT_STATUSES = frozenset({"processed", "approved", "accredited"})
 _APPROVED_PREAPPROVAL_STATUSES = frozenset({"authorized", "active", "approved", "processed"})
@@ -306,6 +341,150 @@ def _map_mp_api_error_code(code: str, message: Any) -> str:
     if "otp" in code:
         return "invalid_otp"
     return code
+
+
+def _extract_raw_mp_error_message(resp_json: Any, fallback_text: str = "") -> str:
+    """Extrae texto legible de error desde la respuesta JSON de Mercado Pago (o fallback)."""
+    if isinstance(resp_json, dict):
+        parts = []
+        for key in ("message", "error_description", "error", "status_detail"):
+            val = resp_json.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        for container_key in ("errors", "cause"):
+            items = resp_json.get(container_key)
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    for subkey in ("message", "description", "code"):
+                        subval = item.get(subkey)
+                        if isinstance(subval, str) and subval.strip():
+                            parts.append(subval.strip())
+        if parts:
+            return " | ".join(dict.fromkeys(parts))
+    return (fallback_text or "").strip()
+
+
+def _sanitize_mp_error_message(
+    raw_message: Any,
+    *,
+    sensitive_values: Sequence[Optional[str]] = (),
+    max_len: int = 200,
+) -> str:
+    """Sanitiza y trunca un mensaje de error de Mercado Pago garantizando cero fuga de secretos/PCI."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw_message or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned:
+        return ""
+
+    for secret_val in sensitive_values:
+        if isinstance(secret_val, str):
+            trimmed = secret_val.strip()
+            if len(trimmed) >= 4 and trimmed in cleaned:
+                cleaned = cleaned.replace(trimmed, "[REDACTED]")
+
+    cleaned = _REDACT_BEARER_PATTERN.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _REDACT_MP_KEY_PATTERN.sub("[REDACTED]", cleaned)
+    cleaned = _REDACT_TOK_PATTERN.sub("[REDACTED]", cleaned)
+    cleaned = _REDACT_PAN_PATTERN.sub("[REDACTED]", cleaned)
+    cleaned = _REDACT_CVV_PATTERN.sub(r"\1\2[REDACTED]", cleaned)
+    cleaned = _REDACT_DOC_PATTERN.sub(r"\1\2[REDACTED]", cleaned)
+
+    if len(cleaned) > max_len:
+        return cleaned[: max(0, max_len - 3)].rstrip() + "..."
+    return cleaned
+
+
+def _log_mp_http_error(
+    *,
+    endpoint: str,
+    http_status: int,
+    resp_json: Any,
+    resp_text: str,
+    user_id: str,
+    idempotency_key: str = "",
+    sensitive_values: Sequence[Optional[str]] = (),
+) -> str:
+    """Registra en WARNING metadatos sanitizados de error HTTP de Mercado Pago y retorna `mp_error_code`."""
+    mp_error_code = _extract_safe_mp_error_code(resp_json)
+    raw_msg = _extract_raw_mp_error_message(resp_json, fallback_text=resp_text)
+    mp_error_message = _sanitize_mp_error_message(
+        raw_msg,
+        sensitive_values=sensitive_values,
+        max_len=200,
+    )
+    logger.warning(
+        f"Mercado Pago respondió HTTP {http_status} en {endpoint} ({mp_error_code}): {mp_error_message}",
+        extra={
+            "user_id": user_id,
+            "idempotency_key": idempotency_key,
+            "mp_endpoint": endpoint,
+            "mp_http_status": http_status,
+            "mp_error_code": mp_error_code,
+            "mp_error_message": mp_error_message,
+        },
+    )
+    return mp_error_code
+
+
+def _should_fallback_preapproval_to_orders_in_sandbox(
+    *,
+    is_sandbox: bool,
+    http_status: int,
+    mp_error_code: str,
+) -> bool:
+    """
+    Habilita fallback automático `/preapproval` -> `/v1/orders` únicamente en Sandbox
+    cuando `/preapproval` falla con 4xx (excepto 401 o rechazos explícitos de tarjeta/CVV/fondos).
+    """
+    if not is_sandbox:
+        return False
+    if not (400 <= http_status < 500) or http_status == 401:
+        return False
+    if mp_error_code in _EXPLICIT_CARD_REJECTION_CODES:
+        return False
+    return True
+
+
+def _build_mp_orders_body(
+    *,
+    user_email: str,
+    external_reference: str,
+    payment_method_id: str,
+    mp_payment_type: str,
+    token: str,
+    installments: int,
+    payer_doc_type: Optional[str],
+    payer_doc_number: Optional[str],
+) -> Dict[str, Any]:
+    payer_payload: Dict[str, Any] = {"email": user_email}
+    if payer_doc_number:
+        payer_payload["identification"] = {
+            "type": payer_doc_type or "DNI",
+            "number": payer_doc_number,
+        }
+    return {
+        "type": "online",
+        "processing_mode": "automatic",
+        "total_amount": PRO_PLAN_AMOUNT_PEN,
+        "external_reference": external_reference,
+        "description": "FinPrice Plan Pro (30 días)",
+        "payer": payer_payload,
+        "transactions": {
+            "payments": [
+                {
+                    "amount": PRO_PLAN_AMOUNT_PEN,
+                    "payment_method": {
+                        "id": payment_method_id,
+                        "type": mp_payment_type,
+                        "token": token,
+                        "installments": installments,
+                    },
+                }
+            ]
+        },
+    }
 
 
 def _validate_currency_and_amount(
@@ -695,12 +874,16 @@ def _build_safe_metadata(
     expires_at: Optional[str],
     source: str,
     preapproval_id: Optional[str] = None,
+    order_id: Optional[str] = None,
+    sandbox_orders_fallback: bool = False,
     auto_renew: bool = False,
     is_renewal: bool = False,
 ) -> str:
     payload: Dict[str, Any] = {
         "payment_id": payment_id,
         "preapproval_id": preapproval_id,
+        "order_id": order_id,
+        "sandbox_orders_fallback": bool(sandbox_orders_fallback),
         "payment_method_id": payment_method_id,
         "payment_type_id": payment_type_id,
         "installments": installments,
@@ -731,11 +914,15 @@ async def _build_idempotent_checkout_response(
     sub_state = compute_subscription_state(sub)
     method_id = str(meta.get("payment_method_id") or fallback_method_id or tx.payment_method)
     is_card = tx.payment_method == "card"
-    preapproval_id = meta.get("preapproval_id") or (tx.external_id if is_card else None)
-    order_id = None if is_card else tx.external_id
+    used_orders_fallback = bool(meta.get("sandbox_orders_fallback")) or (
+        is_card and bool(meta.get("order_id")) and not meta.get("preapproval_id")
+    )
+    is_preapproval = is_card and not used_orders_fallback
+    preapproval_id = (meta.get("preapproval_id") or tx.external_id) if is_preapproval else None
+    order_id = meta.get("order_id") if is_preapproval else (meta.get("order_id") or tx.external_id)
     return PaymentCheckoutResponseSchema(
         status="approved",
-        status_detail=str(meta.get("status_detail") or ("authorized" if is_card else "accredited")),
+        status_detail=str(meta.get("status_detail") or ("authorized" if is_preapproval else "accredited")),
         message="Pago ya procesado anteriormente. Tu Plan Pro está activo.",
         order_id=order_id,
         payment_id=meta.get("payment_id"),
@@ -844,9 +1031,17 @@ async def cancel_mercadopago_preapproval(preapproval_id: str) -> Dict[str, Any]:
         )
 
     if not (200 <= resp.status_code < 300):
-        logger.warning(
-            "Mercado Pago rechazó o falló al cancelar preapproval",
-            extra={"preapproval_id": clean_id, "http_status": resp.status_code},
+        try:
+            err_json = resp.json()
+        except Exception:
+            err_json = {}
+        _log_mp_http_error(
+            endpoint=f"/preapproval/{clean_id}",
+            http_status=resp.status_code,
+            resp_json=err_json,
+            resp_text=getattr(resp, "text", "") or "",
+            user_id="",
+            sensitive_values=(access_token, settings.MERCADOPAGO_WEBHOOK_SECRET, settings.BREVO_API_KEY),
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -1059,37 +1254,30 @@ async def process_pro_checkout(
             },
             "back_url": MERCADOPAGO_BACK_URL,
         }
+        mp_endpoint = "/preapproval"
         api_label = "Mercado Pago Preapproval API"
     else:
         target_url = MERCADOPAGO_ORDERS_URL
-        payer_payload: Dict[str, Any] = {"email": user_email}
-        if checkout.payer_doc_number:
-            payer_payload["identification"] = {
-                "type": checkout.payer_doc_type or "DNI",
-                "number": checkout.payer_doc_number,
-            }
-        mp_body = {
-            "type": "online",
-            "processing_mode": "automatic",
-            "total_amount": PRO_PLAN_AMOUNT_PEN,
-            "external_reference": external_reference,
-            "description": "FinPrice Plan Pro (30 días)",
-            "payer": payer_payload,
-            "transactions": {
-                "payments": [
-                    {
-                        "amount": PRO_PLAN_AMOUNT_PEN,
-                        "payment_method": {
-                            "id": payment_method_id,
-                            "type": mp_payment_type,
-                            "token": checkout.token,
-                            "installments": effective_installments,
-                        },
-                    }
-                ]
-            },
-        }
+        mp_body = _build_mp_orders_body(
+            user_email=user_email,
+            external_reference=external_reference,
+            payment_method_id=payment_method_id,
+            mp_payment_type=mp_payment_type,
+            token=checkout.token,
+            installments=effective_installments,
+            payer_doc_type=checkout.payer_doc_type,
+            payer_doc_number=checkout.payer_doc_number,
+        )
+        mp_endpoint = "/v1/orders"
         api_label = "Mercado Pago Orders API"
+
+    sensitive_values = (
+        checkout.token,
+        checkout.payer_doc_number,
+        access_token,
+        settings.MERCADOPAGO_WEBHOOK_SECRET,
+        settings.BREVO_API_KEY,
+    )
 
     # Liberar transacción de lectura antes de la llamada HTTP externa
     await session.rollback()
@@ -1108,6 +1296,7 @@ async def process_pro_checkout(
             extra={
                 "user_id": user_id,
                 "idempotency_key": checkout.idempotency_key,
+                "mp_endpoint": mp_endpoint,
                 "error_type": type(exc).__name__,
             },
         )
@@ -1116,12 +1305,101 @@ async def process_pro_checkout(
             detail="No pudimos comunicarnos con Mercado Pago en este momento. Intenta nuevamente.",
         )
 
+    try:
+        resp_json = resp.json()
+    except Exception:
+        resp_json = {}
+
+    mp_error_code = "processing_error"
+    if resp.status_code >= 400:
+        mp_error_code = _log_mp_http_error(
+            endpoint=mp_endpoint,
+            http_status=resp.status_code,
+            resp_json=resp_json,
+            resp_text=getattr(resp, "text", "") or "",
+            user_id=user_id,
+            idempotency_key=checkout.idempotency_key,
+            sensitive_values=sensitive_values,
+        )
+
+    used_orders_fallback = False
+    if payment_method == "card" and _should_fallback_preapproval_to_orders_in_sandbox(
+        is_sandbox=settings.mercadopago_is_sandbox,
+        http_status=resp.status_code,
+        mp_error_code=mp_error_code,
+    ):
+        logger.warning(
+            "Sandbox: /preapproval rechazado por restricción de pruebas; ejecutando fallback automático a /v1/orders",
+            extra={
+                "user_id": user_id,
+                "idempotency_key": checkout.idempotency_key,
+                "mp_endpoint": "/preapproval",
+                "mp_http_status": resp.status_code,
+                "mp_error_code": mp_error_code,
+            },
+        )
+        orders_body = _build_mp_orders_body(
+            user_email=user_email,
+            external_reference=external_reference,
+            payment_method_id=payment_method_id,
+            mp_payment_type=mp_payment_type,
+            token=checkout.token,
+            installments=effective_installments,
+            payer_doc_type=checkout.payer_doc_type,
+            payer_doc_number=checkout.payer_doc_number,
+        )
+        try:
+            timeout = httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                fb_resp = await client.post(
+                    MERCADOPAGO_ORDERS_URL,
+                    headers=mp_headers,
+                    json=orders_body,
+                )
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            logger.warning(
+                "Error de red invocando Mercado Pago Orders API (Sandbox fallback)",
+                extra={
+                    "user_id": user_id,
+                    "idempotency_key": checkout.idempotency_key,
+                    "mp_endpoint": "/v1/orders",
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="No pudimos comunicarnos con Mercado Pago en este momento. Intenta nuevamente.",
+            )
+
+        try:
+            fb_json = fb_resp.json()
+        except Exception:
+            fb_json = {}
+
+        if fb_resp.status_code >= 400:
+            mp_error_code = _log_mp_http_error(
+                endpoint="/v1/orders",
+                http_status=fb_resp.status_code,
+                resp_json=fb_json,
+                resp_text=getattr(fb_resp, "text", "") or "",
+                user_id=user_id,
+                idempotency_key=checkout.idempotency_key,
+                sensitive_values=sensitive_values,
+            )
+
+        used_orders_fallback = True
+        resp = fb_resp
+        resp_json = fb_json
+        mp_endpoint = "/v1/orders"
+        api_label = "Mercado Pago Orders API (Sandbox fallback)"
+
     if resp.status_code in (401, 403) or resp.status_code >= 500:
         logger.error(
             f"Respuesta de error de infraestructura desde {api_label}",
             extra={
                 "user_id": user_id,
                 "idempotency_key": checkout.idempotency_key,
+                "mp_endpoint": mp_endpoint,
                 "http_status": resp.status_code,
             },
         )
@@ -1130,21 +1408,17 @@ async def process_pro_checkout(
             detail="La pasarela de pagos respondió con un error temporal. Intenta más tarde.",
         )
 
-    try:
-        resp_json = resp.json()
-    except Exception:
-        resp_json = {}
-
+    is_preapproval_flow = payment_method == "card" and not used_orders_fallback
     if resp.status_code in (400, 402, 422):
-        error_detail = _extract_safe_mp_error_code(resp_json)
+        error_detail = mp_error_code
         mp_obj_id = (
             str(resp_json.get("id") or "").strip() or None
             if isinstance(resp_json, dict)
             else None
         )
         classified: Dict[str, Any] = {
-            "order_id": None if payment_method == "card" else mp_obj_id,
-            "preapproval_id": mp_obj_id if payment_method == "card" else None,
+            "order_id": None if is_preapproval_flow else mp_obj_id,
+            "preapproval_id": mp_obj_id if is_preapproval_flow else None,
             "external_reference": external_reference,
             "payment_id": None,
             "normalized_status": "rejected",
@@ -1154,7 +1428,7 @@ async def process_pro_checkout(
             "last_four_digits": None,
         }
     elif 200 <= resp.status_code < 300 and isinstance(resp_json, dict):
-        if payment_method == "card":
+        if is_preapproval_flow:
             classified = classify_mp_preapproval_response(resp_json)
         else:
             classified = classify_mp_order_response(resp_json)
@@ -1164,6 +1438,7 @@ async def process_pro_checkout(
             extra={
                 "user_id": user_id,
                 "idempotency_key": checkout.idempotency_key,
+                "mp_endpoint": mp_endpoint,
                 "http_status": resp.status_code,
             },
         )
@@ -1172,9 +1447,9 @@ async def process_pro_checkout(
             detail="Respuesta inesperada desde la pasarela de pagos.",
         )
 
-    order_id = classified.get("order_id") if payment_method != "card" else None
-    preapproval_id = classified.get("preapproval_id") if payment_method == "card" else None
-    external_tx_id = preapproval_id if payment_method == "card" else order_id
+    order_id = None if is_preapproval_flow else classified.get("order_id")
+    preapproval_id = classified.get("preapproval_id") if is_preapproval_flow else None
+    external_tx_id = preapproval_id if is_preapproval_flow else order_id
     payment_id = classified.get("payment_id")
     normalized_status = classified["normalized_status"]
     status_detail = classified.get("status_detail")
@@ -1231,7 +1506,7 @@ async def process_pro_checkout(
     granted_expires_dt: Optional[datetime] = None
     subscription_granted = False
     should_send_email = False
-    effective_auto_renew = payment_method == "card" and normalized_status == "approved"
+    effective_auto_renew = is_preapproval_flow and normalized_status == "approved"
 
     if normalized_status == "approved":
         prev_meta = _safe_load_metadata(existing_by_ext.metadata_json) if existing_by_ext else {}
@@ -1274,8 +1549,10 @@ async def process_pro_checkout(
         payer_doc_type=checkout.payer_doc_type if checkout.payer_doc_number else None,
         subscription_granted=subscription_granted,
         expires_at=granted_expires_iso,
-        source="checkout",
+        source="checkout_sandbox_orders" if used_orders_fallback else "checkout",
         preapproval_id=preapproval_id,
+        order_id=order_id,
+        sandbox_orders_fallback=used_orders_fallback,
         auto_renew=effective_auto_renew,
         is_renewal=False,
     )

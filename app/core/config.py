@@ -47,10 +47,11 @@ class Settings(BaseSettings):
     # Notificaciones Push (Firebase Cloud Messaging HTTP v1 API)
     FIREBASE_SERVICE_ACCOUNT_JSON: str = ""
 
-    # Pagos Mercado Pago Checkout API (Orders API v1)
+    # Pagos Mercado Pago Checkout API (Orders API v1 / Preapproval)
     MERCADOPAGO_PUBLIC_KEY: str = ""
     MERCADOPAGO_ACCESS_TOKEN: str = ""
     MERCADOPAGO_WEBHOOK_SECRET: str = ""
+    MERCADOPAGO_SANDBOX: bool = False
 
     # Base de datos asíncrona real (lee de variable de entorno o .env, fallback a SQLite local)
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./finprice.db")
@@ -120,6 +121,25 @@ class Settings(BaseSettings):
         if v is None:
             return ""
         return str(v).strip()
+
+    @field_validator("MERCADOPAGO_SANDBOX", mode="before")
+    @classmethod
+    def parse_mercadopago_sandbox(cls, v: Union[bool, str, int, None]) -> bool:
+        if v is None:
+            return False
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, int):
+            return bool(v)
+        if isinstance(v, str):
+            cleaned = v.strip().lower()
+            if cleaned == "":
+                return False
+            if cleaned in {"true", "1", "yes", "on", "si", "sí"}:
+                return True
+            if cleaned in {"false", "0", "no", "off"}:
+                return False
+        return bool(v)
 
     @field_validator("OTP_EXPIRE_MINUTES", mode="before")
     @classmethod
@@ -217,8 +237,9 @@ class Settings(BaseSettings):
 
     @property
     def mercadopago_is_sandbox(self) -> bool:
-        return (
-            self.MERCADOPAGO_PUBLIC_KEY.upper().startswith("TEST-")
+        return bool(
+            self.MERCADOPAGO_SANDBOX
+            or self.MERCADOPAGO_PUBLIC_KEY.upper().startswith("TEST-")
             or self.MERCADOPAGO_ACCESS_TOKEN.upper().startswith("TEST-")
         )
 

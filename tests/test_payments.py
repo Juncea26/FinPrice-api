@@ -40,6 +40,7 @@ from app.core.config import (
     PRO_PLAN_AMOUNT_FLOAT,
     PRO_PLAN_AMOUNT_PEN,
     PRO_PLAN_DURATION_DAYS,
+    Settings,
     settings,
 )
 from app.core.database import Base, _ensure_new_columns, get_read_db, get_write_db
@@ -140,6 +141,7 @@ async def payments_test_env(tmp_path, monkeypatch):
         "MERCADOPAGO_WEBHOOK_SECRET",
         "whsec_super_secret_test_key_2026",
     )
+    monkeypatch.setattr(settings, "MERCADOPAGO_SANDBOX", False)
 
     rate_limiter.reset()
     reset_rate_limits()
@@ -271,6 +273,48 @@ async def test_payments_config_requires_auth_and_never_exposes_secrets(
     assert res_empty.status_code == 200
     assert res_empty.json()["configured"] is False
     assert res_empty.json()["is_sandbox"] is False
+
+
+@pytest.mark.asyncio
+async def test_payments_config_sandbox_flag_with_app_usr_credentials(
+    payments_test_env, monkeypatch
+):
+    client, _, _ = payments_test_env
+    jwt_tok, _ = await _register_user(
+        client, full_name="Sandbox Config", email="sandbox.config@finprice.pe"
+    )
+
+    monkeypatch.setattr(settings, "MERCADOPAGO_PUBLIC_KEY", "APP_USR-pub-sandbox-123")
+    monkeypatch.setattr(settings, "MERCADOPAGO_ACCESS_TOKEN", "APP_USR-priv-sandbox-456")
+    monkeypatch.setattr(settings, "MERCADOPAGO_SANDBOX", True)
+
+    res = await client.get(
+        "/api/v1/payments/config",
+        headers={"Authorization": f"Bearer {jwt_tok}"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["configured"] is True
+    assert body["is_sandbox"] is True
+    assert body["plan_pro_price"] == 10.0
+    assert "APP_USR-priv-sandbox-456" not in res.text
+
+    assert (
+        Settings(
+            MERCADOPAGO_SANDBOX="true",
+            MERCADOPAGO_PUBLIC_KEY="APP_USR-1",
+            MERCADOPAGO_ACCESS_TOKEN="APP_USR-2",
+        ).mercadopago_is_sandbox
+        is True
+    )
+    assert (
+        Settings(
+            MERCADOPAGO_SANDBOX=False,
+            MERCADOPAGO_PUBLIC_KEY="APP_USR-1",
+            MERCADOPAGO_ACCESS_TOKEN="APP_USR-2",
+        ).mercadopago_is_sandbox
+        is False
+    )
 
 
 @pytest.mark.asyncio
@@ -1608,6 +1652,215 @@ async def test_webhook_preapproval_and_authorized_payment_renewals(
         assert wh_cancel_replay.json()["already_processed"] is True
         assert wh_cancel_replay.json()["subscription_updated"] is False
         assert len(brevo_emails) == 3
+
+
+@pytest.mark.asyncio
+async def test_checkout_card_sandbox_fallback_preapproval_to_orders_and_strict_prod(
+    payments_test_env, monkeypatch, caplog
+):
+    client, SessionMaker, _ = payments_test_env
+    sb_tok, sb_uid = await _register_user(
+        client, full_name="Sandbox Fallback", email="sandbox.fb@finprice.pe"
+    )
+    prod_tok, prod_uid = await _register_user(
+        client, full_name="Prod Strict", email="prod.strict@finprice.pe"
+    )
+
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "xkeysib-test-sb-fallback")
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", "no-reply@finprice.pe")
+    monkeypatch.setattr(settings, "MERCADOPAGO_PUBLIC_KEY", "APP_USR-pub-sandbox-999")
+    monkeypatch.setattr(settings, "MERCADOPAGO_ACCESS_TOKEN", "APP_USR-priv-sandbox-999")
+    monkeypatch.setattr(settings, "MERCADOPAGO_SANDBOX", True)
+
+    captured_mp: List[Dict[str, Any]] = []
+    captured_brevo: List[Dict[str, Any]] = []
+    secret_tok_sb = "tok_sandbox_fallback_12345"
+    secret_dni_sb = "44556677"
+
+    async def fake_post(self, url, *args, headers=None, json=None, **kwargs):
+        url_str = str(url)
+        if url_str == BREVO_SMTP_EMAIL_URL:
+            captured_brevo.append({"url": url_str, "json": json})
+            return httpx.Response(201, json={"messageId": f"<sb-fb-{len(captured_brevo)}@finprice>"})
+        if not url_str.startswith("https://api.mercadopago.com/"):
+            return await _ORIG_ASYNC_POST(self, url, *args, headers=headers, json=json, **kwargs)
+
+        captured_mp.append({"url": url_str, "headers": dict(headers or {}), "json": json})
+        if url_str == "https://api.mercadopago.com/preapproval":
+            return httpx.Response(
+                400,
+                json={
+                    "error": "bad_request",
+                    "message": (
+                        "Both payer and collector must be real or test users "
+                        f"ref={secret_tok_sb} dni={secret_dni_sb} "
+                        f"Bearer {settings.MERCADOPAGO_ACCESS_TOKEN}"
+                    ),
+                },
+            )
+        if url_str == "https://api.mercadopago.com/v1/orders":
+            return httpx.Response(
+                201,
+                json={
+                    "id": "ORD_SANDBOX_FALLBACK_01",
+                    "status": "processed",
+                    "status_detail": "accredited",
+                    "total_amount": "10.00",
+                    "currency": "PEN",
+                    "external_reference": (json or {}).get("external_reference"),
+                    "transactions": {
+                        "payments": [
+                            {
+                                "id": "PAY_SANDBOX_FALLBACK_01",
+                                "amount": "10.00",
+                                "status": "processed",
+                                "status_detail": "accredited",
+                                "payment_method": {"id": "visa", "type": "credit_card"},
+                            }
+                        ]
+                    },
+                },
+            )
+        raise AssertionError(f"URL inesperada: {url_str}")
+
+    idem_sb = str(uuid.uuid4())
+    sb_payload = {
+        "token": secret_tok_sb,
+        "payment_method": "card",
+        "payment_method_id": "visa",
+        "installments": 1,
+        "payer_doc_type": "DNI",
+        "payer_doc_number": secret_dni_sb,
+        "card_last4": "4242",
+        "card_exp_month": 12,
+        "card_exp_year": 2029,
+        "card_holder": "SANDBOX USER",
+        "idempotency_key": idem_sb,
+    }
+
+    # Parte A: En Sandbox (APP_USR- + MERCADOPAGO_SANDBOX=True), /preapproval 400 -> fallback /v1/orders
+    with caplog.at_level("WARNING"), patch.object(httpx.AsyncClient, "post", new=fake_post):
+        before = datetime.now(timezone.utc).replace(tzinfo=None)
+        res_sb = await client.post(
+            "/api/v1/payments/checkout",
+            headers={"Authorization": f"Bearer {sb_tok}"},
+            json=sb_payload,
+        )
+        after = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        assert res_sb.status_code == 200, res_sb.text
+        data_sb = res_sb.json()
+        assert data_sb["status"] == "approved"
+        assert data_sb["order_id"] == "ORD_SANDBOX_FALLBACK_01"
+        assert data_sb["payment_id"] == "PAY_SANDBOX_FALLBACK_01"
+        assert data_sb["preapproval_id"] is None
+        assert data_sb["plan"] == "pro"
+        assert data_sb["subscription_status"] == "active"
+        assert data_sb["has_active_pro"] is True
+        assert data_sb["auto_renew"] is False
+        assert data_sb["saved_card"] == {
+            "brand": "visa",
+            "last4": "4242",
+            "exp_month": 12,
+            "exp_year": 2029,
+            "holder": "SANDBOX USER",
+        }
+
+        assert len(captured_mp) == 2
+        assert captured_mp[0]["url"] == "https://api.mercadopago.com/preapproval"
+        assert captured_mp[1]["url"] == "https://api.mercadopago.com/v1/orders"
+        orders_json = captured_mp[1]["json"]
+        assert orders_json["total_amount"] == "10.00"
+        assert orders_json["processing_mode"] == "automatic"
+        assert orders_json["transactions"]["payments"][0]["payment_method"]["token"] == secret_tok_sb
+
+        assert len(captured_brevo) == 1
+        assert "10.00" in captured_brevo[0]["json"]["htmlContent"]
+        assert "4242" in captured_brevo[0]["json"]["htmlContent"]
+
+        # Reintento idempotente no vuelve a llamar MP ni Brevo y conserva order_id
+        retry_sb = await client.post(
+            "/api/v1/payments/checkout",
+            headers={"Authorization": f"Bearer {sb_tok}"},
+            json=sb_payload,
+        )
+        assert retry_sb.status_code == 200
+        retry_data = retry_sb.json()
+        assert retry_data["idempotent_replay"] is True
+        assert retry_data["order_id"] == "ORD_SANDBOX_FALLBACK_01"
+        assert retry_data["preapproval_id"] is None
+        assert len(captured_mp) == 2
+        assert len(captured_brevo) == 1
+
+    # Verificar log diagnóstico sanitizado en WARNING
+    mp_warn_records = [
+        rec for rec in caplog.records if getattr(rec, "mp_endpoint", None) == "/preapproval"
+    ]
+    assert len(mp_warn_records) >= 1
+    first_warn = mp_warn_records[0]
+    assert first_warn.mp_http_status == 400
+    assert first_warn.mp_error_code == "bad_request"
+    assert len(first_warn.mp_error_message) <= 200
+    assert "Both payer and collector" in first_warn.mp_error_message
+
+    full_logs = caplog.text + "\n" + "\n".join(rec.getMessage() for rec in caplog.records)
+    for sensitive in (secret_tok_sb, secret_dni_sb, settings.MERCADOPAGO_ACCESS_TOKEN):
+        assert sensitive not in full_logs
+
+    async with SessionMaker() as s:
+        sub_sb = (
+            await s.execute(select(Subscription).where(Subscription.user_id == sb_uid))
+        ).scalar_one()
+        assert sub_sb.plan == "pro"
+        assert sub_sb.status == "active"
+        assert sub_sb.saved_card_last4 == "4242"
+        assert before + timedelta(days=PRO_PLAN_DURATION_DAYS) - timedelta(seconds=5) <= sub_sb.expires_at
+        assert sub_sb.expires_at <= after + timedelta(days=PRO_PLAN_DURATION_DAYS) + timedelta(seconds=5)
+
+        tx_sb = (
+            await s.execute(select(PaymentTransaction).where(PaymentTransaction.user_id == sb_uid))
+        ).scalar_one()
+        assert tx_sb.amount_pen == 10.0
+        assert tx_sb.status == "approved"
+        assert tx_sb.external_id == "ORD_SANDBOX_FALLBACK_01"
+
+    # Parte B: En Producción (MERCADOPAGO_SANDBOX=False con APP_USR-), NO debe hacer fallback a /v1/orders
+    monkeypatch.setattr(settings, "MERCADOPAGO_SANDBOX", False)
+    captured_mp.clear()
+    captured_brevo.clear()
+
+    with patch.object(httpx.AsyncClient, "post", new=fake_post):
+        res_prod = await client.post(
+            "/api/v1/payments/checkout",
+            headers={"Authorization": f"Bearer {prod_tok}"},
+            json={
+                "token": "tok_prod_strict_12345",
+                "payment_method": "card",
+                "payment_method_id": "visa",
+                "installments": 1,
+                "card_last4": "4242",
+                "card_exp_month": 12,
+                "card_exp_year": 2029,
+                "card_holder": "PROD STRICT",
+                "idempotency_key": str(uuid.uuid4()),
+            },
+        )
+        assert res_prod.status_code == 200, res_prod.text
+        data_prod = res_prod.json()
+        assert data_prod["status"] == "rejected"
+        assert data_prod["plan"] == "free"
+        assert data_prod["has_active_pro"] is False
+        assert data_prod["saved_card"] is None
+        assert len(captured_mp) == 1
+        assert captured_mp[0]["url"] == "https://api.mercadopago.com/preapproval"
+        assert len(captured_brevo) == 0
+
+    async with SessionMaker() as s:
+        sub_prod = (
+            await s.execute(select(Subscription).where(Subscription.user_id == prod_uid))
+        ).scalar_one()
+        assert sub_prod.plan == "free"
+        assert sub_prod.saved_card_last4 is None
 
 
 @pytest.mark.asyncio
