@@ -7,11 +7,17 @@ Pruebas unitarias e integrales sobre SQLite temporal aislado para `community-off
    sin caracteres de control), 404 para `productId` no-`cat_` inexistente, y herencia de categoría
    para productos existentes del catálogo.
 4. Edición (`PUT`) y eliminación (`DELETE`) en camelCase sobre `/api/v1/community-offers/{id}`.
-5. Migración idempotente de esquema legado en SQLite (elimina FK a `products` y agrega columna
-   `category` preservando datos) y generación de DDL compatible con Neon PostgreSQL.
-6. Preservación de ofertas `cat_*` durante `sync_and_upsert_catalog`.
+5. Migración idempotente de esquema legado en SQLite (elimina FK a `products`, convierte `photo_uri`
+   a `TEXT`, agrega `category` y `author_user_id`, limpia filas rotas `author_user_id IS NULL` con
+   `content://%`) y generación de DDL compatible con Neon PostgreSQL.
+6. Soporte de Data URIs base64 (`data:image/jpeg;base64,...`) y URLs `http(s)://` sin recortes.
+7. Control estricto de propiedad por usuario (JWT): `GET` público, `POST`/`PUT`/`DELETE` con JWT,
+   `authorUserId` en respuestas, resolución de `authorName` real y `403` para usuarios no autores.
+8. Preservación de ofertas `cat_*` durante `sync_and_upsert_catalog`.
 """
+from typing import Dict, Tuple
 from unittest.mock import patch
+import uuid
 
 from httpx import ASGITransport, AsyncClient
 import pytest
@@ -20,19 +26,37 @@ from sqlalchemy import event, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.core.auth import create_access_token, hash_password
 from app.core.config import settings
 from app.core.database import Base, _ensure_new_columns, get_read_db, get_write_db
 from app.core.rate_limiter import reset_rate_limits
 from app.core.security import rate_limiter
 from app.core.seed_data import sync_and_upsert_catalog
-from app.models.entities import CommunityOfferEntity, ProductEntity
+from app.models.entities import CommunityOfferEntity, ProductEntity, User
 from app.services.catalog_service import catalog_service
 from main import app
 
 
+async def _register_test_user(
+    client: AsyncClient,
+    *,
+    full_name: str,
+    email: str,
+    password: str = "Password123!",
+) -> Tuple[Dict[str, str], str]:
+    """Registra un usuario real en el entorno aislado y retorna `(headers_jwt, user_id)`."""
+    res = await client.post(
+        "/api/v1/auth/register",
+        json={"full_name": full_name, "email": email, "password": password},
+    )
+    assert res.status_code == 201, res.text
+    data = res.json()
+    return {"Authorization": f"Bearer {data['access_token']}"}, data["user"]["id"]
+
+
 @pytest_asyncio.fixture
 async def community_test_env(tmp_path, monkeypatch):
-    """BD SQLite temporal aislada con PRAGMA foreign_keys = ON y dependencias sobreescritas."""
+    """BD SQLite temporal aislada con PRAGMA foreign_keys = ON y usuario autenticado por defecto."""
     db_file = tmp_path / "community_offers.db"
     test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
 
@@ -68,6 +92,10 @@ async def community_test_env(tmp_path, monkeypatch):
         async with SessionMaker() as s:
             yield s
 
+    monkeypatch.setattr(settings, "JWT_SECRET_KEY", "test_jwt_secret_community_2026")
+    monkeypatch.setattr(settings, "JWT_EXPIRE_DAYS", 30)
+    monkeypatch.setattr(settings, "BREVO_API_KEY", None)
+    monkeypatch.setattr(settings, "BREVO_SENDER_EMAIL", None)
     monkeypatch.setattr(settings, "ENABLE_AUTO_CATEGORY_DISCOVERY", False)
     monkeypatch.setattr(settings, "RATE_LIMIT_WRITE_PER_MINUTE", 100)
     rate_limiter.reset()
@@ -81,7 +109,12 @@ async def community_test_env(tmp_path, monkeypatch):
             transport=ASGITransport(app=app),
             base_url="http://testserver",
         ) as client:
-            yield client, SessionMaker, test_engine
+            default_headers, default_user_id = await _register_test_user(
+                client,
+                full_name="Usuario Prueba",
+                email="tester.default@finprice.pe",
+            )
+            yield client, SessionMaker, test_engine, default_headers, default_user_id
     finally:
         app.dependency_overrides.clear()
         rate_limiter.reset()
@@ -92,8 +125,8 @@ async def community_test_env(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_create_and_get_community_offer_cat_otras(community_test_env):
-    """Permite crear y recuperar una oferta con productId='cat_otras' y category='Otras'."""
-    client, _session_maker, _engine = community_test_env
+    """Permite crear con JWT y recuperar públicamente una oferta con productId='cat_otras' y category='Otras'."""
+    client, _session_maker, _engine, auth_headers, user_id = community_test_env
 
     payload = {
         "productId": "cat_otras",
@@ -108,7 +141,7 @@ async def test_create_and_get_community_offer_cat_otras(community_test_env):
         "authorName": "Ana Torres",
         "category": "Otras",
     }
-    res_create = await client.post("/api/v1/community-offers", json=payload)
+    res_create = await client.post("/api/v1/community-offers", json=payload, headers=auth_headers)
     assert res_create.status_code == 201, res_create.text
     created = res_create.json()
     assert created["id"].startswith("comm_off_")
@@ -123,6 +156,7 @@ async def test_create_and_get_community_offer_cat_otras(community_test_env):
     assert created["photoUri"] == "https://cdn.example.com/cafetera.jpg"
     assert created["comment"] == "Buena oferta vista en vitrina"
     assert created["authorName"] == "Ana Torres"
+    assert created["authorUserId"] == user_id
     assert isinstance(created["timestampMillis"], int)
     assert isinstance(created["formattedDate"], str)
 
@@ -139,12 +173,13 @@ async def test_create_and_get_community_offer_cat_otras(community_test_env):
         assert items[0]["id"] == created["id"]
         assert items[0]["productId"] == "cat_otras"
         assert items[0]["category"] == "Otras"
+        assert items[0]["authorUserId"] == user_id
 
 
 @pytest.mark.asyncio
 async def test_create_and_get_future_arbitrary_categories(community_test_env):
     """Acepta cualquier categoría futura arbitraria con prefijo cat_* sin listas cerradas."""
-    client, _session_maker, _engine = community_test_env
+    client, _session_maker, _engine, auth_headers, _user_id = community_test_env
 
     payloads = [
         {
@@ -190,7 +225,7 @@ async def test_create_and_get_future_arbitrary_categories(community_test_env):
 
     created_ids = []
     for p in payloads:
-        res = await client.post("/api/v1/community-offers", json=p)
+        res = await client.post("/api/v1/community-offers", json=p, headers=auth_headers)
         assert res.status_code == 201, res.text
         created_ids.append(res.json()["id"])
 
@@ -215,11 +250,12 @@ async def test_create_and_get_future_arbitrary_categories(community_test_env):
 @pytest.mark.asyncio
 async def test_community_offer_optional_nullable_and_validation_edge_cases(community_test_env):
     """Valida campos opcionales/nullables, sanitización, 404 no-cat_ y herencia desde catálogo."""
-    client, session_maker, _engine = community_test_env
+    client, session_maker, _engine, auth_headers, user_id = community_test_env
 
-    # 1. Campos opcionales nulos con category=None
+    # 1. Campos opcionales nulos con category=None resuelven autor real desde JWT
     res_null = await client.post(
         "/api/v1/community-offers",
+        headers=auth_headers,
         json={
             "productId": "cat_hogar",
             "productName": "Juego de Ollas Acero",
@@ -240,11 +276,13 @@ async def test_community_offer_optional_nullable_and_validation_edge_cases(commu
     assert null_data["category"] is None
     assert null_data["photoUri"] == ""
     assert null_data["comment"] == ""
-    assert null_data["authorName"] == "Usuario FinPrice"
+    assert null_data["authorName"] == "Usuario Prueba"
+    assert null_data["authorUserId"] == user_id
 
     # 2. productName omitido/nulo con category presente
     res_no_name_cat = await client.post(
         "/api/v1/community-offers",
+        headers=auth_headers,
         json={
             "productId": "cat_jardineria",
             "productName": None,
@@ -262,6 +300,7 @@ async def test_community_offer_optional_nullable_and_validation_edge_cases(commu
     # 3. productName y category ambos nulos en cat_*
     res_no_name_no_cat = await client.post(
         "/api/v1/community-offers",
+        headers=auth_headers,
         json={
             "productId": "cat_salud_bienestar",
             "physicalStoreName": "Inkafarma Central",
@@ -277,6 +316,7 @@ async def test_community_offer_optional_nullable_and_validation_edge_cases(commu
     # 4. Caracteres de control y longitud > 80 en category => 422
     res_ctrl = await client.post(
         "/api/v1/community-offers",
+        headers=auth_headers,
         json={
             "productId": "cat_ropa",
             "physicalStoreName": "Tienda Local",
@@ -291,6 +331,7 @@ async def test_community_offer_optional_nullable_and_validation_edge_cases(commu
 
     res_long = await client.post(
         "/api/v1/community-offers",
+        headers=auth_headers,
         json={
             "productId": "cat_ropa",
             "physicalStoreName": "Tienda Local",
@@ -309,6 +350,7 @@ async def test_community_offer_optional_nullable_and_validation_edge_cases(commu
     # 5. Producto real inexistente sin prefijo cat_ => 404
     res_missing = await client.post(
         "/api/v1/community-offers",
+        headers=auth_headers,
         json={
             "productId": "prod_inexistente_999",
             "physicalStoreName": "Tienda Demo",
@@ -337,6 +379,7 @@ async def test_community_offer_optional_nullable_and_validation_edge_cases(commu
 
     res_prod = await client.post(
         "/api/v1/community-offers",
+        headers=auth_headers,
         json={
             "productId": "prod_test_phone",
             "physicalStoreName": "Ripley San Isidro",
@@ -355,11 +398,12 @@ async def test_community_offer_optional_nullable_and_validation_edge_cases(commu
 
 @pytest.mark.asyncio
 async def test_update_and_delete_community_offer_camelcase(community_test_env):
-    """Valida PUT y DELETE en camelCase sobre /api/v1/community-offers/{id}."""
-    client, _session_maker, _engine = community_test_env
+    """Valida PUT y DELETE en camelCase sobre /api/v1/community-offers/{id} para su autor."""
+    client, _session_maker, _engine, auth_headers, user_id = community_test_env
 
     res_create = await client.post(
         "/api/v1/community-offers",
+        headers=auth_headers,
         json={
             "productId": "cat_otras",
             "productName": "Set de Pesas",
@@ -376,6 +420,7 @@ async def test_update_and_delete_community_offer_camelcase(community_test_env):
 
     res_put = await client.put(
         f"/api/v1/community-offers/{offer_id}",
+        headers=auth_headers,
         json={
             "productId": "cat_deportes",
             "category": "Deportes y Fitness",
@@ -391,15 +436,17 @@ async def test_update_and_delete_community_offer_camelcase(community_test_env):
     assert updated["productName"] == "Mancuernas 10kg"
     assert updated["priceFound"] == 79.9
     assert updated["comment"] == "Actualizado con nuevo stock"
+    assert updated["authorUserId"] == user_id
 
     res_clear_cat = await client.put(
         f"/api/v1/community-offers/{offer_id}",
+        headers=auth_headers,
         json={"category": None},
     )
     assert res_clear_cat.status_code == 200
     assert res_clear_cat.json()["category"] is None
 
-    res_del = await client.delete(f"/api/v1/community-offers/{offer_id}")
+    res_del = await client.delete(f"/api/v1/community-offers/{offer_id}", headers=auth_headers)
     assert res_del.status_code == 204
 
     res_after = await client.get("/api/v1/community-offers")
@@ -408,8 +455,174 @@ async def test_update_and_delete_community_offer_camelcase(community_test_env):
 
 
 @pytest.mark.asyncio
+async def test_community_offer_ownership_and_jwt_authorization(community_test_env):
+    """Solo el autor (JWT) puede editar/eliminar; GET es público y devuelve authorUserId."""
+    client, session_maker, _engine, _default_headers, _default_uid = community_test_env
+
+    # 1. Sin JWT => 401 en POST, PUT y DELETE
+    base_payload = {
+        "productId": "cat_otras",
+        "productName": "Ventilador Torre",
+        "physicalStoreName": "Plaza Vea Miraflores",
+        "department": "Lima",
+        "province": "Lima",
+        "district": "Miraflores",
+        "priceFound": 139.0,
+        "category": "Otras",
+    }
+    res_unauth_post = await client.post("/api/v1/community-offers", json=base_payload)
+    assert res_unauth_post.status_code == 401
+    res_unauth_put = await client.put("/api/v1/community-offers/comm_off_fake", json={"priceFound": 99.0})
+    assert res_unauth_put.status_code == 401
+    res_unauth_del = await client.delete("/api/v1/community-offers/comm_off_fake")
+    assert res_unauth_del.status_code == 401
+
+    # 2. Registrar Usuario A y Usuario B
+    headers_a, user_a_id = await _register_test_user(
+        client,
+        full_name="Ana Torres",
+        email="ana.torres@finprice.pe",
+    )
+    headers_b, user_b_id = await _register_test_user(
+        client,
+        full_name="Bruno Díaz",
+        email="bruno.diaz@finprice.pe",
+    )
+    assert user_a_id != user_b_id
+
+    # Usuario A publica con authorName="Usuario Comunidad" y luego con "" => usa full_name real
+    res_a1 = await client.post(
+        "/api/v1/community-offers",
+        headers=headers_a,
+        json={**base_payload, "authorName": "Usuario Comunidad"},
+    )
+    assert res_a1.status_code == 201, res_a1.text
+    offer_a1 = res_a1.json()
+    assert offer_a1["authorUserId"] == user_a_id
+    assert offer_a1["authorName"] == "Ana Torres"
+
+    res_a2 = await client.post(
+        "/api/v1/community-offers",
+        headers=headers_a,
+        json={**base_payload, "productName": "Lámpara LED", "authorName": "   "},
+    )
+    assert res_a2.status_code == 201, res_a2.text
+    assert res_a2.json()["authorUserId"] == user_a_id
+    assert res_a2.json()["authorName"] == "Ana Torres"
+
+    # Usuario C con full_name vacío => usa prefijo del correo antes de '@'
+    user_c_id = str(uuid.uuid4())
+    async with session_maker() as session:
+        session.add(
+            User(
+                id=user_c_id,
+                email="carlos.mendoza@finprice.pe",
+                full_name="",
+                password_hash=hash_password("Password123!"),
+                is_active=True,
+                email_verified=True,
+            )
+        )
+        await session.commit()
+    token_c = create_access_token(user_c_id, "carlos.mendoza@finprice.pe")
+    headers_c = {"Authorization": f"Bearer {token_c}"}
+
+    res_c = await client.post(
+        "/api/v1/community-offers",
+        headers=headers_c,
+        json={**base_payload, "productName": "Mouse Gamer", "authorName": "Usuario Comunidad"},
+    )
+    assert res_c.status_code == 201, res_c.text
+    assert res_c.json()["authorUserId"] == user_c_id
+    assert res_c.json()["authorName"] == "carlos.mendoza"
+
+    # 3. GET sigue siendo público y devuelve authorUserId
+    res_public_get = await client.get("/api/v1/community-offers")
+    assert res_public_get.status_code == 200
+    public_items = {it["id"]: it for it in res_public_get.json()}
+    assert public_items[offer_a1["id"]]["authorUserId"] == user_a_id
+    assert public_items[res_c.json()["id"]]["authorUserId"] == user_c_id
+
+    # 4. Usuario B recibe 403 al intentar PUT o DELETE sobre la oferta de A
+    res_b_put = await client.put(
+        f"/api/v1/community-offers/{offer_a1['id']}",
+        headers=headers_b,
+        json={"priceFound": 1.0},
+    )
+    assert res_b_put.status_code == 403
+    assert "Solo el autor puede modificar o eliminar esta publicación" in res_b_put.json()["detail"]
+
+    res_b_del = await client.delete(
+        f"/api/v1/community-offers/{offer_a1['id']}",
+        headers=headers_b,
+    )
+    assert res_b_del.status_code == 403
+    assert "Solo el autor puede modificar o eliminar esta publicación" in res_b_del.json()["detail"]
+
+    # Verificar que la oferta de A no fue modificada ni eliminada
+    res_check = await client.get("/api/v1/community-offers")
+    after_b = {it["id"]: it for it in res_check.json()}
+    assert offer_a1["id"] in after_b
+    assert after_b[offer_a1["id"]]["priceFound"] == 139.0
+
+    # 5. Publicación heredada con author_user_id=None tampoco puede editarse/eliminarse (403)
+    async with session_maker() as session:
+        session.add(
+            CommunityOfferEntity(
+                id="comm_off_legacy_null",
+                product_id="cat_otras",
+                category="Otras",
+                product_name="Oferta Legada",
+                physical_store_name="Tienda Centro",
+                department="Lima",
+                province="Lima",
+                district="Lima",
+                price_found=99.0,
+                photo_uri="",
+                comment="",
+                timestamp_millis=1700000000000,
+                formatted_date="01 Nov 2026, 10:00",
+                author_name="Anónimo",
+                author_user_id=None,
+            )
+        )
+        await session.commit()
+
+    res_legacy_put = await client.put(
+        "/api/v1/community-offers/comm_off_legacy_null",
+        headers=headers_a,
+        json={"priceFound": 80.0},
+    )
+    assert res_legacy_put.status_code == 403
+    res_legacy_del = await client.delete(
+        "/api/v1/community-offers/comm_off_legacy_null",
+        headers=headers_a,
+    )
+    assert res_legacy_del.status_code == 403
+
+    # 6. Usuario A sí puede editar (PUT) y eliminar (DELETE) su propia oferta
+    res_a_put = await client.put(
+        f"/api/v1/community-offers/{offer_a1['id']}",
+        headers=headers_a,
+        json={"priceFound": 119.0, "comment": "Precio actualizado por su autor"},
+    )
+    assert res_a_put.status_code == 200, res_a_put.text
+    assert res_a_put.json()["priceFound"] == 119.0
+    assert res_a_put.json()["authorUserId"] == user_a_id
+
+    res_a_del = await client.delete(
+        f"/api/v1/community-offers/{offer_a1['id']}",
+        headers=headers_a,
+    )
+    assert res_a_del.status_code == 204
+
+    res_final = await client.get("/api/v1/community-offers")
+    assert all(it["id"] != offer_a1["id"] for it in res_final.json())
+
+
+@pytest.mark.asyncio
 async def test_legacy_sqlite_migration_drops_fk_and_adds_category(tmp_path):
-    """Migra tabla SQLite legada con FK a products y sin columna category sin perder filas."""
+    """Migra tabla SQLite legada: quita FK, convierte photo_uri a TEXT, agrega author_user_id y limpia content:// rotas."""
     db_file = tmp_path / "legacy_sqlite.db"
     legacy_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
 
@@ -471,6 +684,21 @@ async def test_legacy_sqlite_migration_drops_fk_and_adds_category(tmp_path):
                     """
                 )
             )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO community_offers (
+                        id, product_id, product_name, physical_store_name, department,
+                        province, district, price_found, photo_uri, comment,
+                        timestamp_millis, formatted_date, author_name, created_at
+                    ) VALUES (
+                        'comm_broken_content', 'prod_legacy_1', 'Foto Rota Local', 'Tienda Rota',
+                        'Lima', 'Lima', 'Lima', 150.0, 'content://media/external/images/media/42', 'URI local',
+                        1700000000001, '01 Nov 2026, 10:01', 'Usuario Legado', '2026-11-01 10:01:00'
+                    )
+                    """
+                )
+            )
 
         # Antes de migrar, la FK rechaza product_id='cat_otras'
         with pytest.raises(IntegrityError):
@@ -484,8 +712,8 @@ async def test_legacy_sqlite_migration_drops_fk_and_adds_category(tmp_path):
                             timestamp_millis, formatted_date, author_name
                         ) VALUES (
                             'comm_fail', 'cat_otras', 'Prueba FK', 'Tienda',
-                            'Lima', 'Lima', 'Lima', 10.0, '', '', 1700000000001,
-                            '01 Nov 2026, 10:01', 'Tester'
+                            'Lima', 'Lima', 'Lima', 10.0, '', '', 1700000000002,
+                            '01 Nov 2026, 10:02', 'Tester'
                         )
                         """
                     )
@@ -502,15 +730,18 @@ async def test_legacy_sqlite_migration_drops_fk_and_adds_category(tmp_path):
             cols = {c["name"] for c in col_defs}
             col_types = {c["name"]: str(c["type"]).upper() for c in col_defs}
             fks = insp.get_foreign_keys("community_offers")
-            return cols, col_types, fks
+            idx_names = {idx["name"] for idx in insp.get_indexes("community_offers")}
+            return cols, col_types, fks, idx_names
 
         long_jpeg_data_uri = "data:image/jpeg;base64," + ("/9j/4AAQSkZJRgAB+2=" * 120)
         assert len(long_jpeg_data_uri) > 2000
 
         async with legacy_engine.begin() as conn:
-            cols, col_types, fks = await conn.run_sync(_inspect_schema)
+            cols, col_types, fks, idx_names = await conn.run_sync(_inspect_schema)
             assert "category" in cols
+            assert "author_user_id" in cols
             assert "TEXT" in col_types["photo_uri"]
+            assert "ix_community_offers_author_user_id" in idx_names
             assert not any(fk.get("referred_table") == "products" for fk in fks)
 
             await conn.execute(
@@ -519,11 +750,11 @@ async def test_legacy_sqlite_migration_drops_fk_and_adds_category(tmp_path):
                     INSERT INTO community_offers (
                         id, product_id, category, product_name, physical_store_name, department,
                         province, district, price_found, photo_uri, comment,
-                        timestamp_millis, formatted_date, author_name
+                        timestamp_millis, formatted_date, author_name, author_user_id
                     ) VALUES (
                         'comm_cat_1', 'cat_electrodomesticos', 'Electrodomésticos', 'Licuadora Oster',
-                        'Plaza Vea', 'Lima', 'Lima', 'Surco', 249.0, :photo_uri, '', 1700000000002,
-                        '01 Nov 2026, 10:02', 'Tester'
+                        'Plaza Vea', 'Lima', 'Lima', 'Surco', 249.0, :photo_uri, '', 1700000000003,
+                        '01 Nov 2026, 10:03', 'Tester', 'user_123'
                     )
                     """
                 ),
@@ -533,14 +764,14 @@ async def test_legacy_sqlite_migration_drops_fk_and_adds_category(tmp_path):
             rows = (
                 await conn.execute(
                     text(
-                        "SELECT id, product_id, category, photo_uri "
+                        "SELECT id, product_id, category, photo_uri, author_user_id "
                         "FROM community_offers ORDER BY timestamp_millis"
                     )
                 )
             ).all()
             assert rows == [
-                ("comm_legacy_1", "prod_legacy_1", None, ""),
-                ("comm_cat_1", "cat_electrodomesticos", "Electrodomésticos", long_jpeg_data_uri),
+                ("comm_legacy_1", "prod_legacy_1", None, "", None),
+                ("comm_cat_1", "cat_electrodomesticos", "Electrodomésticos", long_jpeg_data_uri, "user_123"),
             ]
     finally:
         await legacy_engine.dispose()
@@ -586,12 +817,21 @@ def test_legacy_postgres_migration_drops_fk_and_adds_category():
         _ensure_new_columns(_FakeSyncConn())
 
     assert "ALTER TABLE community_offers ADD COLUMN IF NOT EXISTS category VARCHAR(80)" in executed_sql
+    assert "ALTER TABLE community_offers ADD COLUMN IF NOT EXISTS author_user_id VARCHAR(128)" in executed_sql
     assert "ALTER TABLE community_offers ALTER COLUMN photo_uri TYPE TEXT" in executed_sql
     assert (
         'ALTER TABLE community_offers DROP CONSTRAINT IF EXISTS "community_offers_product_id_fkey"'
         in executed_sql
     )
     assert "CREATE INDEX IF NOT EXISTS ix_community_offers_category ON community_offers (category)" in executed_sql
+    assert (
+        "CREATE INDEX IF NOT EXISTS ix_community_offers_author_user_id ON community_offers (author_user_id)"
+        in executed_sql
+    )
+    assert (
+        "DELETE FROM community_offers WHERE author_user_id IS NULL AND photo_uri LIKE 'content://%'"
+        in executed_sql
+    )
 
     # Segunda pasada ya migrada: no debe volver a emitir ALTER COLUMN TYPE TEXT
     executed_sql_second = []
@@ -611,6 +851,7 @@ def test_legacy_postgres_migration_drops_fk_and_adds_category():
                 {"name": "id", "type": "VARCHAR(80)"},
                 {"name": "product_id", "type": "VARCHAR(80)"},
                 {"name": "category", "type": "VARCHAR(80)"},
+                {"name": "author_user_id", "type": "VARCHAR(128)"},
                 {"name": "photo_uri", "type": "TEXT"},
             ]
 
@@ -626,7 +867,7 @@ def test_legacy_postgres_migration_drops_fk_and_adds_category():
 @pytest.mark.asyncio
 async def test_community_offer_jpeg_data_uri_roundtrip_and_security(community_test_env):
     """Soporta Data URI base64 (JPEG/PNG/WEBP) y URLs http(s) sin recortar ni escapar, rechazando esquemas inseguros."""
-    client, _session_maker, _engine = community_test_env
+    client, _session_maker, _engine, auth_headers, _user_id = community_test_env
 
     jpeg_data_uri = "data:image/jpeg;base64," + ("/9j/4AAQSkZJRgABAQAAAQABAAD+ab" * 80) + "=="
     assert len(jpeg_data_uri) > 2000
@@ -634,6 +875,7 @@ async def test_community_offer_jpeg_data_uri_roundtrip_and_security(community_te
     # 1. Crear y leer oferta con JPEG Data URI > 2,000 caracteres intacto
     res_create = await client.post(
         "/api/v1/community-offers",
+        headers=auth_headers,
         json={
             "productId": "cat_otras",
             "productName": "Cafetera Express",
@@ -662,6 +904,7 @@ async def test_community_offer_jpeg_data_uri_roundtrip_and_security(community_te
     assert len(updated_jpeg_uri) > 1000
     res_put = await client.put(
         f"/api/v1/community-offers/{created['id']}",
+        headers=auth_headers,
         json={"photoUri": updated_jpeg_uri},
     )
     assert res_put.status_code == 200, res_put.text
@@ -675,6 +918,7 @@ async def test_community_offer_jpeg_data_uri_roundtrip_and_security(community_te
     ):
         res_ok = await client.post(
             "/api/v1/community-offers",
+            headers=auth_headers,
             json={
                 "productId": "cat_electrodomesticos",
                 "productName": "Hervidor Eléctrico",
@@ -701,6 +945,7 @@ async def test_community_offer_jpeg_data_uri_roundtrip_and_security(community_te
     ):
         res_bad = await client.post(
             "/api/v1/community-offers",
+            headers=auth_headers,
             json={
                 "productId": "cat_otras",
                 "productName": "Producto Inválido",
@@ -719,7 +964,7 @@ async def test_community_offer_jpeg_data_uri_roundtrip_and_security(community_te
 @pytest.mark.asyncio
 async def test_seed_sync_preserves_cat_prefix_community_offers(community_test_env):
     """sync_and_upsert_catalog conserva ofertas comunitarias cat_* tras ambas ramas de limpieza."""
-    client, session_maker, _engine = community_test_env
+    client, session_maker, _engine, auth_headers, _user_id = community_test_env
 
     for pid, cat, pname in (
         ("cat_otras", "Otras", "Termo Acero 1L"),
@@ -727,6 +972,7 @@ async def test_seed_sync_preserves_cat_prefix_community_offers(community_test_en
     ):
         res = await client.post(
             "/api/v1/community-offers",
+            headers=auth_headers,
             json={
                 "productId": pid,
                 "productName": pname,

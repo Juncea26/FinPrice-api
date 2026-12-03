@@ -309,6 +309,10 @@ class CommunityPhysicalOfferSchema(CamelModel):
     timestamp_millis: int = Field(..., description="Marca de tiempo en milisegundos")
     formatted_date: str = Field(..., description="Fecha formateada (ej. '22 Oct 2026, 10:30')")
     author_name: str = Field(default="Usuario FinPrice", description="Nombre del autor")
+    author_user_id: Optional[str] = Field(
+        default=None,
+        description="ID del usuario autenticado autor de la publicación",
+    )
 
 
 class CommunityOfferCreateSchema(CamelModel):
@@ -331,7 +335,7 @@ class CommunityOfferCreateSchema(CamelModel):
     price_found: float = Field(..., gt=0)
     photo_uri: Optional[str] = ""
     comment: Optional[str] = ""
-    author_name: Optional[str] = "Usuario FinPrice"
+    author_name: Optional[str] = None
 
     @field_validator("category", mode="before")
     @classmethod

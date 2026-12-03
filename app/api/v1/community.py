@@ -11,8 +11,10 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import get_current_user
 from app.core.database import get_read_db, get_write_db
 from app.core.security import check_read_rate_limit, check_write_rate_limit, sanitize_input_text
+from app.models.entities import User
 from app.models.schemas import (
     CommunityOfferCreateSchema,
     CommunityOfferUpdateSchema,
@@ -202,9 +204,14 @@ async def list_community_offers(
 async def create_community_offer(
     offer_in: CommunityOfferCreateSchema,
     session: AsyncSession = Depends(get_write_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Registra una oferta física real encontrada en tienda local."""
-    return await catalog_service.create_community_offer(session=session, offer_in=offer_in)
+    return await catalog_service.create_community_offer(
+        session=session,
+        offer_in=offer_in,
+        current_user=current_user,
+    )
 
 
 @router.put(
@@ -223,11 +230,15 @@ async def update_community_offer_endpoint(
     offer_id: str,
     offer_in: CommunityOfferUpdateSchema,
     session: AsyncSession = Depends(get_write_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Actualiza los datos de una oferta física reportada previamente."""
     clean_id = sanitize_input_text(offer_id, max_length=80)
     return await catalog_service.update_community_offer(
-        session=session, offer_id=clean_id, offer_update=offer_in
+        session=session,
+        offer_id=clean_id,
+        offer_update=offer_in,
+        current_user=current_user,
     )
 
 
@@ -246,10 +257,15 @@ async def update_community_offer_endpoint(
 async def delete_community_offer_endpoint(
     offer_id: str,
     session: AsyncSession = Depends(get_write_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Elimina una oferta física comunitaria por ID."""
     clean_id = sanitize_input_text(offer_id, max_length=80)
-    deleted = await catalog_service.delete_community_offer(session=session, offer_id=clean_id)
+    deleted = await catalog_service.delete_community_offer(
+        session=session,
+        offer_id=clean_id,
+        current_user=current_user,
+    )
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

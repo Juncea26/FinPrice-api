@@ -47,6 +47,7 @@ from app.models.entities import (
     PriceHistoryEntity,
     ProductEntity,
     StoreOfferEntity,
+    User,
 )
 from app.models.schemas import (
     CancellationSuggestionCreateSchema,
@@ -1114,6 +1115,22 @@ class CatalogService:
         return cleaned.lower().startswith("cat_") and bool(cleaned[4:].strip())
 
     @staticmethod
+    def _resolve_community_author_name(
+        raw_author_name: Optional[str],
+        current_user: Optional[User],
+    ) -> str:
+        """Resuelve el nombre visible del autor usando el nombre real del usuario autenticado cuando falta o es genérico."""
+        cleaned = (raw_author_name or "").strip()
+        if not cleaned or cleaned.lower() in {"usuario comunidad", "usuario finprice"}:
+            user_full_name = (getattr(current_user, "full_name", None) or "").strip()
+            if user_full_name:
+                cleaned = user_full_name
+            else:
+                email_val = (getattr(current_user, "email", None) or "").strip()
+                cleaned = email_val.split("@", 1)[0].strip() if "@" in email_val else email_val
+        return sanitize_input_text(cleaned or "Usuario FinPrice", max_length=80) or "Usuario FinPrice"
+
+    @staticmethod
     def _serialize_community_offer(o: CommunityOfferEntity) -> CommunityPhysicalOfferSchema:
         """Serializa una entidad de oferta comunitaria incluyendo su categoría libre."""
         return CommunityPhysicalOfferSchema(
@@ -1131,6 +1148,7 @@ class CatalogService:
             timestamp_millis=o.timestamp_millis,
             formatted_date=o.formatted_date,
             author_name=o.author_name or "Usuario FinPrice",
+            author_user_id=o.author_user_id,
         )
 
     async def get_community_offers(
@@ -1170,9 +1188,12 @@ class CatalogService:
         ]
 
     async def create_community_offer(
-        self, session: AsyncSession, offer_in: CommunityOfferCreateSchema
+        self,
+        session: AsyncSession,
+        offer_in: CommunityOfferCreateSchema,
+        current_user: User,
     ) -> CommunityPhysicalOfferSchema:
-        """Registra una oferta física real en la base de datos validando ubigeo y categorías abiertas."""
+        """Registra una oferta física real en la base de datos validando ubigeo, autoría y categorías abiertas."""
         if self._is_ghost_community_record(
             author_name=offer_in.author_name,
             text_content=offer_in.comment,
@@ -1234,8 +1255,7 @@ class CatalogService:
                 detail=str(exc),
             )
         comment = sanitize_input_text(offer_in.comment or "", max_length=500) or ""
-        raw_author = (offer_in.author_name or "").strip() or "Usuario FinPrice"
-        author_name = sanitize_input_text(raw_author, max_length=80) or "Usuario FinPrice"
+        author_name = self._resolve_community_author_name(offer_in.author_name, current_user)
 
         now_utc = datetime.now(timezone.utc)
         now_naive = now_utc.replace(tzinfo=None)
@@ -1254,6 +1274,7 @@ class CatalogService:
             timestamp_millis=int(now_utc.timestamp() * 1000),
             formatted_date=now_utc.strftime("%d %b %Y, %H:%M"),
             author_name=author_name,
+            author_user_id=str(current_user.id),
             created_at=now_naive,
         )
 
@@ -1268,8 +1289,9 @@ class CatalogService:
         session: AsyncSession,
         offer_id: str,
         offer_update: Union[CommunityOfferUpdateSchema, Dict[str, Any]],
+        current_user: User,
     ) -> CommunityPhysicalOfferSchema:
-        """Actualiza una oferta física comunitaria por ID."""
+        """Actualiza una oferta física comunitaria por ID validando autoría."""
         if isinstance(offer_update, CommunityOfferUpdateSchema):
             parsed = offer_update
         else:
@@ -1298,13 +1320,23 @@ class CatalogService:
                 detail=f"Oferta comunitaria '{offer_id}' no encontrada.",
             )
 
+        if not offer.author_user_id or offer.author_user_id != str(current_user.id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Solo el autor puede modificar o eliminar esta publicación",
+            )
+
         fields_set = parsed.model_fields_set
 
-        next_author = (
-            sanitize_input_text((parsed.author_name or "").strip() or "Usuario FinPrice", max_length=80)
-            if "author_name" in fields_set and parsed.author_name is not None
-            else offer.author_name
-        )
+        if "author_name" in fields_set and parsed.author_name is not None:
+            if self._is_ghost_community_record(author_name=parsed.author_name):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Publicación bloqueada: no se permiten registros fantasma de 'Usuario Real' ni 'liquidación de vitrina'.",
+                )
+            next_author = self._resolve_community_author_name(parsed.author_name, current_user)
+        else:
+            next_author = offer.author_name
         next_comment = (
             sanitize_input_text(parsed.comment or "", max_length=500)
             if "comment" in fields_set and parsed.comment is not None
@@ -1380,21 +1412,31 @@ class CatalogService:
             offer.photo_uri = parsed.photo_uri or ""
 
         if "author_name" in fields_set and parsed.author_name is not None:
-            offer.author_name = next_author or "Usuario FinPrice"
+            offer.author_name = next_author
 
         await session.commit()
         await session.refresh(offer)
 
         return self._serialize_community_offer(offer)
 
-    async def delete_community_offer(self, session: AsyncSession, offer_id: str) -> bool:
-        """Elimina una oferta física comunitaria por ID."""
+    async def delete_community_offer(
+        self,
+        session: AsyncSession,
+        offer_id: str,
+        current_user: User,
+    ) -> bool:
+        """Elimina una oferta física comunitaria por ID validando autoría."""
         res = await session.execute(
             select(CommunityOfferEntity).where(CommunityOfferEntity.id == offer_id)
         )
         offer = res.scalar_one_or_none()
         if not offer:
             return False
+        if not offer.author_user_id or offer.author_user_id != str(current_user.id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Solo el autor puede modificar o eliminar esta publicación",
+            )
         await session.delete(offer)
         await session.commit()
         return True

@@ -153,6 +153,7 @@ class CommunityOfferEntity(Base):
     timestamp_millis = Column(BigInteger, nullable=False)
     formatted_date = Column(String(100), nullable=False)
     author_name = Column(String(100), default="Usuario FinPrice")
+    author_user_id = Column(String(128), nullable=True, index=True)
     created_at = Column(DateTime, default=utc_now_naive)
 
     product = relationship(
