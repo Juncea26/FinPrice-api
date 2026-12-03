@@ -209,10 +209,48 @@ class PriceDropNotificationSchema(CamelModel):
         return self.image_url
 
 
+_SCHEMA_CONTROL_CHAR_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
+_HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
+
+
+def sanitize_free_category(value: Any, max_length: int = 80) -> Optional[str]:
+    """Sanitiza una categoría libre (trim, sin control chars ni HTML tags, <= max_length) sin lista cerrada."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("La categoría debe ser una cadena de texto.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if _SCHEMA_CONTROL_CHAR_PATTERN.search(cleaned):
+        raise ValueError("La categoría contiene caracteres de control no permitidos.")
+    cleaned = _HTML_TAG_PATTERN.sub("", cleaned).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_length:
+        raise ValueError(f"La categoría excede la longitud máxima permitida de {max_length} caracteres.")
+    return cleaned
+
+
+def sanitize_community_product_id(value: Any, max_length: int = 80) -> str:
+    """Sanitiza product_id permitiendo IDs de catálogo o prefijos genéricos 'cat_*'."""
+    if not isinstance(value, str):
+        raise ValueError("El identificador 'productId' debe ser una cadena de texto.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("El identificador 'productId' no puede estar vacío.")
+    if len(cleaned) > max_length:
+        raise ValueError(f"El identificador 'productId' excede {max_length} caracteres.")
+    if _SCHEMA_CONTROL_CHAR_PATTERN.search(cleaned) or _HTML_TAG_PATTERN.search(cleaned):
+        raise ValueError("El identificador 'productId' contiene caracteres no permitidos.")
+    return cleaned
+
+
 class CommunityPhysicalOfferSchema(CamelModel):
     id: str = Field(..., description="UUID único de la oferta comunitaria")
     product_id: str = Field(..., description="ID del producto asociado")
     product_name: str = Field(..., description="Nombre del producto")
+    category: Optional[str] = Field(default=None, description="Categoría libre de la oferta comunitaria")
     physical_store_name: str = Field(..., description="Nombre de la tienda física (ej. 'Falabella Mall Aventura')")
     department: str = Field(..., description="Departamento peruano (ej. Lambayeque, Lima)")
     province: str = Field(..., description="Provincia")
@@ -226,16 +264,62 @@ class CommunityPhysicalOfferSchema(CamelModel):
 
 
 class CommunityOfferCreateSchema(CamelModel):
-    product_id: str = Field(..., description="ID del producto existente")
-    product_name: Optional[str] = None
+    product_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=80,
+        description="ID de producto del catálogo o prefijo genérico de categoría 'cat_*'",
+    )
+    product_name: Optional[str] = Field(default=None, max_length=255)
+    category: Optional[str] = Field(
+        default=None,
+        max_length=80,
+        description="Categoría libre sanitizada sin lista cerrada",
+    )
     physical_store_name: str = Field(..., min_length=2, max_length=120)
     department: str = Field(..., description="Departamento del Perú")
     province: str = Field(..., min_length=2, max_length=100)
     district: str = Field(..., min_length=2, max_length=100)
     price_found: float = Field(..., gt=0)
-    photo_uri: str = ""
-    comment: str = ""
-    author_name: str = "Usuario FinPrice"
+    photo_uri: Optional[str] = ""
+    comment: Optional[str] = ""
+    author_name: Optional[str] = "Usuario FinPrice"
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def validate_category(cls, v: Any) -> Optional[str]:
+        return sanitize_free_category(v, max_length=80)
+
+    @field_validator("product_id", mode="before")
+    @classmethod
+    def validate_product_id(cls, v: Any) -> str:
+        return sanitize_community_product_id(v, max_length=80)
+
+
+class CommunityOfferUpdateSchema(CamelModel):
+    product_id: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    product_name: Optional[str] = Field(default=None, max_length=255)
+    category: Optional[str] = Field(default=None, max_length=80)
+    physical_store_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    department: Optional[str] = Field(default=None, max_length=100)
+    province: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    district: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    price_found: Optional[float] = Field(default=None, gt=0)
+    photo_uri: Optional[str] = None
+    comment: Optional[str] = None
+    author_name: Optional[str] = None
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def validate_category(cls, v: Any) -> Optional[str]:
+        return sanitize_free_category(v, max_length=80)
+
+    @field_validator("product_id", mode="before")
+    @classmethod
+    def validate_product_id(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        return sanitize_community_product_id(v, max_length=80)
 
 
 # ==============================================================================
@@ -711,7 +795,6 @@ _CLIENT_AMOUNT_FORBIDDEN_FIELDS = frozenset(
 )
 _PAYMENT_METHOD_ID_PATTERN = re.compile(r"^[a-z0-9_]{2,32}$")
 _DOC_TYPE_PATTERN = re.compile(r"^[A-Z0-9_]{2,20}$")
-_SCHEMA_CONTROL_CHAR_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class PaymentConfigResponseSchema(BaseModel):

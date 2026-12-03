@@ -81,8 +81,8 @@ class ProductEntity(Base):
     )
     community_offers = relationship(
         "CommunityOfferEntity",
-        back_populates="product",
-        cascade="all, delete-orphan",
+        primaryjoin="ProductEntity.id == foreign(CommunityOfferEntity.product_id)",
+        viewonly=True,
         lazy="selectin",
     )
     community_posts = relationship(
@@ -140,9 +140,8 @@ class CommunityOfferEntity(Base):
     __tablename__ = "community_offers"
 
     id = Column(String(80), primary_key=True, index=True)
-    product_id = Column(
-        String(80), ForeignKey("products.id", ondelete="CASCADE"), nullable=False, index=True
-    )
+    product_id = Column(String(80), nullable=False, index=True)
+    category = Column(String(80), nullable=True, index=True)
     product_name = Column(String(255), nullable=False)
     physical_store_name = Column(String(120), nullable=False)
     department = Column(String(100), nullable=False, index=True)
@@ -156,7 +155,11 @@ class CommunityOfferEntity(Base):
     author_name = Column(String(100), default="Usuario FinPrice")
     created_at = Column(DateTime, default=utc_now_naive)
 
-    product = relationship("ProductEntity", back_populates="community_offers")
+    product = relationship(
+        "ProductEntity",
+        primaryjoin="foreign(CommunityOfferEntity.product_id) == ProductEntity.id",
+        viewonly=True,
+    )
 
 
 class CommunityPostEntity(Base):

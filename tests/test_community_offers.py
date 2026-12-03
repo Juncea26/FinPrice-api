@@ -1,0 +1,618 @@
+"""
+Pruebas unitarias e integrales sobre SQLite temporal aislado para `community-offers`:
+1. Creación y listado con `productId="cat_otras"` y `category="Otras"` en camelCase (Android).
+2. Creación y listado con categorías futuras arbitrarias (`cat_electrodomesticos`, `cat_ropa`, etc.)
+   sin listas cerradas y sin errores 404/422.
+3. Manejo seguro de campos opcionales/nullables, sanitización de `category` (trim, <= 80 chars,
+   sin caracteres de control), 404 para `productId` no-`cat_` inexistente, y herencia de categoría
+   para productos existentes del catálogo.
+4. Edición (`PUT`) y eliminación (`DELETE`) en camelCase sobre `/api/v1/community-offers/{id}`.
+5. Migración idempotente de esquema legado en SQLite (elimina FK a `products` y agrega columna
+   `category` preservando datos) y generación de DDL compatible con Neon PostgreSQL.
+6. Preservación de ofertas `cat_*` durante `sync_and_upsert_catalog`.
+"""
+from unittest.mock import patch
+
+from httpx import ASGITransport, AsyncClient
+import pytest
+import pytest_asyncio
+from sqlalchemy import event, inspect, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from app.core.config import settings
+from app.core.database import Base, _ensure_new_columns, get_read_db, get_write_db
+from app.core.rate_limiter import reset_rate_limits
+from app.core.security import rate_limiter
+from app.core.seed_data import sync_and_upsert_catalog
+from app.models.entities import CommunityOfferEntity, ProductEntity
+from app.services.catalog_service import catalog_service
+from main import app
+
+
+@pytest_asyncio.fixture
+async def community_test_env(tmp_path, monkeypatch):
+    """BD SQLite temporal aislada con PRAGMA foreign_keys = ON y dependencias sobreescritas."""
+    db_file = tmp_path / "community_offers.db"
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+
+    @event.listens_for(test_engine.sync_engine, "connect")
+    def _enable_sqlite_fk(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.close()
+
+    SessionMaker = async_sessionmaker(
+        bind=test_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_ensure_new_columns)
+        # Idempotencia de migración en segunda pasada
+        await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_ensure_new_columns)
+
+    async def _override_write_db():
+        async with SessionMaker() as s:
+            try:
+                yield s
+            except Exception:
+                await s.rollback()
+                raise
+
+    async def _override_read_db():
+        async with SessionMaker() as s:
+            yield s
+
+    monkeypatch.setattr(settings, "ENABLE_AUTO_CATEGORY_DISCOVERY", False)
+    monkeypatch.setattr(settings, "RATE_LIMIT_WRITE_PER_MINUTE", 100)
+    rate_limiter.reset()
+    reset_rate_limits()
+    catalog_service.invalidate_cache()
+
+    app.dependency_overrides[get_write_db] = _override_write_db
+    app.dependency_overrides[get_read_db] = _override_read_db
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            yield client, SessionMaker, test_engine
+    finally:
+        app.dependency_overrides.clear()
+        rate_limiter.reset()
+        reset_rate_limits()
+        catalog_service.invalidate_cache()
+        await test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_create_and_get_community_offer_cat_otras(community_test_env):
+    """Permite crear y recuperar una oferta con productId='cat_otras' y category='Otras'."""
+    client, _session_maker, _engine = community_test_env
+
+    payload = {
+        "productId": "cat_otras",
+        "productName": "Cafetera Italiana 6 Tazas",
+        "physicalStoreName": "Galería Centro Lima",
+        "department": "Lima",
+        "province": "Lima",
+        "district": "Cercado de Lima",
+        "priceFound": 89.9,
+        "photoUri": "https://cdn.example.com/cafetera.jpg",
+        "comment": "Buena oferta vista en vitrina",
+        "authorName": "Ana Torres",
+        "category": "Otras",
+    }
+    res_create = await client.post("/api/v1/community-offers", json=payload)
+    assert res_create.status_code == 201, res_create.text
+    created = res_create.json()
+    assert created["id"].startswith("comm_off_")
+    assert created["productId"] == "cat_otras"
+    assert created["productName"] == "Cafetera Italiana 6 Tazas"
+    assert created["category"] == "Otras"
+    assert created["physicalStoreName"] == "Galería Centro Lima"
+    assert created["department"] == "Lima"
+    assert created["province"] == "Lima"
+    assert created["district"] == "Cercado de Lima"
+    assert created["priceFound"] == 89.9
+    assert created["photoUri"] == "https://cdn.example.com/cafetera.jpg"
+    assert created["comment"] == "Buena oferta vista en vitrina"
+    assert created["authorName"] == "Ana Torres"
+    assert isinstance(created["timestampMillis"], int)
+    assert isinstance(created["formattedDate"], str)
+
+    for url in (
+        "/api/v1/community-offers",
+        "/api/v1/community-offers?product_id=cat_otras",
+        "/api/v1/community-offers?productId=cat_otras",
+        "/api/v1/community-offers?category=Otras",
+    ):
+        res_get = await client.get(url)
+        assert res_get.status_code == 200, url
+        items = res_get.json()
+        assert len(items) == 1
+        assert items[0]["id"] == created["id"]
+        assert items[0]["productId"] == "cat_otras"
+        assert items[0]["category"] == "Otras"
+
+
+@pytest.mark.asyncio
+async def test_create_and_get_future_arbitrary_categories(community_test_env):
+    """Acepta cualquier categoría futura arbitraria con prefijo cat_* sin listas cerradas."""
+    client, _session_maker, _engine = community_test_env
+
+    payloads = [
+        {
+            "productId": "cat_electrodomesticos",
+            "productName": "Refrigeradora LG Inverter 395L",
+            "physicalStoreName": "Hiraoka Arequipa",
+            "department": "Arequipa",
+            "province": "Arequipa",
+            "district": "Cayma",
+            "priceFound": 1899.5,
+            "photoUri": "",
+            "comment": "Stock disponible en piso 2",
+            "authorName": "Carlos Quispe",
+            "category": "Electrodomésticos",
+        },
+        {
+            "productId": "cat_ropa",
+            "productName": "Casaca Cortaviento Impermeable",
+            "physicalStoreName": "Saga Falabella Cusco",
+            "department": "Cusco",
+            "province": "Cusco",
+            "district": "Wanchaq",
+            "priceFound": 149.0,
+            "photoUri": "",
+            "comment": "Etiqueta roja de temporada",
+            "authorName": "Lucía Vega",
+            "category": "Ropa",
+        },
+        {
+            "productId": "cat_mascotas_2030",
+            "productName": "Rascador 3 Niveles",
+            "physicalStoreName": "PetShop El Polo",
+            "department": "La Libertad",
+            "province": "Trujillo",
+            "district": "Víctor Larco",
+            "priceFound": 219.9,
+            "photoUri": "",
+            "comment": "Incluye juguete colgante",
+            "authorName": "Diego Paredes",
+            "category": "  Mascotas & Jardín  ",
+        },
+    ]
+
+    created_ids = []
+    for p in payloads:
+        res = await client.post("/api/v1/community-offers", json=p)
+        assert res.status_code == 201, res.text
+        created_ids.append(res.json()["id"])
+
+    res_all = await client.get("/api/v1/community-offers")
+    assert res_all.status_code == 200
+    all_items = res_all.json()
+    assert len(all_items) == 3
+
+    by_pid = {item["productId"]: item for item in all_items}
+    assert by_pid["cat_electrodomesticos"]["category"] == "Electrodomésticos"
+    assert by_pid["cat_ropa"]["category"] == "Ropa"
+    assert by_pid["cat_mascotas_2030"]["category"] == "Mascotas & Jardín"
+
+    res_electro = await client.get("/api/v1/community-offers?category=Electrodomésticos")
+    assert res_electro.status_code == 200
+    electro_items = res_electro.json()
+    assert len(electro_items) == 1
+    assert electro_items[0]["id"] == created_ids[0]
+    assert electro_items[0]["productId"] == "cat_electrodomesticos"
+
+
+@pytest.mark.asyncio
+async def test_community_offer_optional_nullable_and_validation_edge_cases(community_test_env):
+    """Valida campos opcionales/nullables, sanitización, 404 no-cat_ y herencia desde catálogo."""
+    client, session_maker, _engine = community_test_env
+
+    # 1. Campos opcionales nulos con category=None
+    res_null = await client.post(
+        "/api/v1/community-offers",
+        json={
+            "productId": "cat_hogar",
+            "productName": "Juego de Ollas Acero",
+            "physicalStoreName": "Metro Pershing",
+            "department": "Lima",
+            "province": "Lima",
+            "district": "Jesús María",
+            "priceFound": 249.0,
+            "photoUri": None,
+            "comment": None,
+            "authorName": None,
+            "category": None,
+        },
+    )
+    assert res_null.status_code == 201, res_null.text
+    null_data = res_null.json()
+    assert "category" in null_data
+    assert null_data["category"] is None
+    assert null_data["photoUri"] == ""
+    assert null_data["comment"] == ""
+    assert null_data["authorName"] == "Usuario FinPrice"
+
+    # 2. productName omitido/nulo con category presente
+    res_no_name_cat = await client.post(
+        "/api/v1/community-offers",
+        json={
+            "productId": "cat_jardineria",
+            "productName": None,
+            "physicalStoreName": "Sodimac Javier Prado",
+            "department": "Lima",
+            "province": "Lima",
+            "district": "San Borja",
+            "priceFound": 69.0,
+            "category": "Jardinería",
+        },
+    )
+    assert res_no_name_cat.status_code == 201, res_no_name_cat.text
+    assert res_no_name_cat.json()["productName"] == "Oferta en Jardinería"
+
+    # 3. productName y category ambos nulos en cat_*
+    res_no_name_no_cat = await client.post(
+        "/api/v1/community-offers",
+        json={
+            "productId": "cat_salud_bienestar",
+            "physicalStoreName": "Inkafarma Central",
+            "department": "Lima",
+            "province": "Lima",
+            "district": "Miraflores",
+            "priceFound": 45.5,
+        },
+    )
+    assert res_no_name_no_cat.status_code == 201, res_no_name_no_cat.text
+    assert res_no_name_no_cat.json()["productName"] == "Salud Bienestar"
+
+    # 4. Caracteres de control y longitud > 80 en category => 422
+    res_ctrl = await client.post(
+        "/api/v1/community-offers",
+        json={
+            "productId": "cat_ropa",
+            "physicalStoreName": "Tienda Local",
+            "department": "Lima",
+            "province": "Lima",
+            "district": "Lima",
+            "priceFound": 50.0,
+            "category": "Ropa\x00Invalida",
+        },
+    )
+    assert res_ctrl.status_code == 422
+
+    res_long = await client.post(
+        "/api/v1/community-offers",
+        json={
+            "productId": "cat_ropa",
+            "physicalStoreName": "Tienda Local",
+            "department": "Lima",
+            "province": "Lima",
+            "district": "Lima",
+            "priceFound": 50.0,
+            "category": "X" * 81,
+        },
+    )
+    assert res_long.status_code == 422
+
+    res_get_ctrl = await client.get("/api/v1/community-offers?category=Ropa%00")
+    assert res_get_ctrl.status_code == 422
+
+    # 5. Producto real inexistente sin prefijo cat_ => 404
+    res_missing = await client.post(
+        "/api/v1/community-offers",
+        json={
+            "productId": "prod_inexistente_999",
+            "physicalStoreName": "Tienda Demo",
+            "department": "Lima",
+            "province": "Lima",
+            "district": "Miraflores",
+            "priceFound": 120.0,
+            "category": "Smartphones",
+        },
+    )
+    assert res_missing.status_code == 404
+
+    # 6. Producto real existente hereda su categoría si no se envía category
+    async with session_maker() as session:
+        session.add(
+            ProductEntity(
+                id="prod_test_phone",
+                title="Teléfono Demo 128GB",
+                category="Smartphones",
+                brand="DemoBrand",
+                best_price=999.0,
+                original_price=1199.0,
+            )
+        )
+        await session.commit()
+
+    res_prod = await client.post(
+        "/api/v1/community-offers",
+        json={
+            "productId": "prod_test_phone",
+            "physicalStoreName": "Ripley San Isidro",
+            "department": "Lima",
+            "province": "Lima",
+            "district": "San Isidro",
+            "priceFound": 899.0,
+        },
+    )
+    assert res_prod.status_code == 201, res_prod.text
+    prod_offer = res_prod.json()
+    assert prod_offer["productId"] == "prod_test_phone"
+    assert prod_offer["productName"] == "Teléfono Demo 128GB"
+    assert prod_offer["category"] == "Smartphones"
+
+
+@pytest.mark.asyncio
+async def test_update_and_delete_community_offer_camelcase(community_test_env):
+    """Valida PUT y DELETE en camelCase sobre /api/v1/community-offers/{id}."""
+    client, _session_maker, _engine = community_test_env
+
+    res_create = await client.post(
+        "/api/v1/community-offers",
+        json={
+            "productId": "cat_otras",
+            "productName": "Set de Pesas",
+            "physicalStoreName": "Marathon Jockey",
+            "department": "Lima",
+            "province": "Lima",
+            "district": "Santiago de Surco",
+            "priceFound": 59.9,
+            "category": "Otras",
+        },
+    )
+    assert res_create.status_code == 201
+    offer_id = res_create.json()["id"]
+
+    res_put = await client.put(
+        f"/api/v1/community-offers/{offer_id}",
+        json={
+            "productId": "cat_deportes",
+            "category": "Deportes y Fitness",
+            "productName": "Mancuernas 10kg",
+            "priceFound": 79.9,
+            "comment": "Actualizado con nuevo stock",
+        },
+    )
+    assert res_put.status_code == 200, res_put.text
+    updated = res_put.json()
+    assert updated["productId"] == "cat_deportes"
+    assert updated["category"] == "Deportes y Fitness"
+    assert updated["productName"] == "Mancuernas 10kg"
+    assert updated["priceFound"] == 79.9
+    assert updated["comment"] == "Actualizado con nuevo stock"
+
+    res_clear_cat = await client.put(
+        f"/api/v1/community-offers/{offer_id}",
+        json={"category": None},
+    )
+    assert res_clear_cat.status_code == 200
+    assert res_clear_cat.json()["category"] is None
+
+    res_del = await client.delete(f"/api/v1/community-offers/{offer_id}")
+    assert res_del.status_code == 204
+
+    res_after = await client.get("/api/v1/community-offers")
+    assert res_after.status_code == 200
+    assert all(item["id"] != offer_id for item in res_after.json())
+
+
+@pytest.mark.asyncio
+async def test_legacy_sqlite_migration_drops_fk_and_adds_category(tmp_path):
+    """Migra tabla SQLite legada con FK a products y sin columna category sin perder filas."""
+    db_file = tmp_path / "legacy_sqlite.db"
+    legacy_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+
+    @event.listens_for(legacy_engine.sync_engine, "connect")
+    def _enable_sqlite_fk(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.close()
+
+    try:
+        async with legacy_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE products (
+                        id VARCHAR(80) NOT NULL PRIMARY KEY,
+                        title VARCHAR(255) NOT NULL
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE community_offers (
+                        id VARCHAR(80) NOT NULL PRIMARY KEY,
+                        product_id VARCHAR(80) NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+                        product_name VARCHAR(255) NOT NULL,
+                        physical_store_name VARCHAR(120) NOT NULL,
+                        department VARCHAR(100) NOT NULL,
+                        province VARCHAR(100) NOT NULL,
+                        district VARCHAR(100) NOT NULL,
+                        price_found FLOAT NOT NULL,
+                        photo_uri VARCHAR(500),
+                        comment TEXT,
+                        timestamp_millis BIGINT NOT NULL,
+                        formatted_date VARCHAR(100) NOT NULL,
+                        author_name VARCHAR(100),
+                        created_at DATETIME
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text("INSERT INTO products (id, title) VALUES ('prod_legacy_1', 'Producto Legado')")
+            )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO community_offers (
+                        id, product_id, product_name, physical_store_name, department,
+                        province, district, price_found, photo_uri, comment,
+                        timestamp_millis, formatted_date, author_name, created_at
+                    ) VALUES (
+                        'comm_legacy_1', 'prod_legacy_1', 'Producto Legado', 'Hiraoka Centro',
+                        'Lima', 'Lima', 'Lima', 199.0, '', 'Fila previa', 1700000000000,
+                        '01 Nov 2026, 10:00', 'Usuario Legado', '2026-11-01 10:00:00'
+                    )
+                    """
+                )
+            )
+
+        # Antes de migrar, la FK rechaza product_id='cat_otras'
+        with pytest.raises(IntegrityError):
+            async with legacy_engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        """
+                        INSERT INTO community_offers (
+                            id, product_id, product_name, physical_store_name, department,
+                            province, district, price_found, photo_uri, comment,
+                            timestamp_millis, formatted_date, author_name
+                        ) VALUES (
+                            'comm_fail', 'cat_otras', 'Prueba FK', 'Tienda',
+                            'Lima', 'Lima', 'Lima', 10.0, '', '', 1700000000001,
+                            '01 Nov 2026, 10:01', 'Tester'
+                        )
+                        """
+                    )
+                )
+
+        # Ejecutar migración dos veces (idempotente)
+        async with legacy_engine.begin() as conn:
+            await conn.run_sync(_ensure_new_columns)
+            await conn.run_sync(_ensure_new_columns)
+
+        def _inspect_schema(sync_conn):
+            insp = inspect(sync_conn)
+            cols = {c["name"] for c in insp.get_columns("community_offers")}
+            fks = insp.get_foreign_keys("community_offers")
+            return cols, fks
+
+        async with legacy_engine.begin() as conn:
+            cols, fks = await conn.run_sync(_inspect_schema)
+            assert "category" in cols
+            assert not any(fk.get("referred_table") == "products" for fk in fks)
+
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO community_offers (
+                        id, product_id, category, product_name, physical_store_name, department,
+                        province, district, price_found, photo_uri, comment,
+                        timestamp_millis, formatted_date, author_name
+                    ) VALUES (
+                        'comm_cat_1', 'cat_electrodomesticos', 'Electrodomésticos', 'Licuadora Oster',
+                        'Plaza Vea', 'Lima', 'Lima', 'Surco', 249.0, '', '', 1700000000002,
+                        '01 Nov 2026, 10:02', 'Tester'
+                    )
+                    """
+                )
+            )
+
+            rows = (
+                await conn.execute(
+                    text("SELECT id, product_id, category FROM community_offers ORDER BY timestamp_millis")
+                )
+            ).all()
+            assert rows == [
+                ("comm_legacy_1", "prod_legacy_1", None),
+                ("comm_cat_1", "cat_electrodomesticos", "Electrodomésticos"),
+            ]
+    finally:
+        await legacy_engine.dispose()
+
+
+def test_legacy_postgres_migration_drops_fk_and_adds_category():
+    """Verifica el DDL generado por _ensure_new_columns para Neon PostgreSQL."""
+    executed_sql = []
+
+    class _FakeDialect:
+        name = "postgresql"
+
+    class _FakeSyncConn:
+        dialect = _FakeDialect()
+
+        def execute(self, statement):
+            executed_sql.append(str(statement))
+
+    class _FakeInspector:
+        def get_table_names(self):
+            return ["community_offers"]
+
+        def get_columns(self, table_name):
+            assert table_name == "community_offers"
+            return [{"name": "id"}, {"name": "product_id"}]
+
+        def get_foreign_keys(self, table_name):
+            assert table_name == "community_offers"
+            return [
+                {
+                    "name": "community_offers_product_id_fkey",
+                    "constrained_columns": ["product_id"],
+                    "referred_table": "products",
+                    "referred_columns": ["id"],
+                }
+            ]
+
+    with patch("sqlalchemy.inspect", return_value=_FakeInspector()):
+        _ensure_new_columns(_FakeSyncConn())
+
+    assert "ALTER TABLE community_offers ADD COLUMN IF NOT EXISTS category VARCHAR(80)" in executed_sql
+    assert (
+        'ALTER TABLE community_offers DROP CONSTRAINT IF EXISTS "community_offers_product_id_fkey"'
+        in executed_sql
+    )
+    assert "CREATE INDEX IF NOT EXISTS ix_community_offers_category ON community_offers (category)" in executed_sql
+
+
+@pytest.mark.asyncio
+async def test_seed_sync_preserves_cat_prefix_community_offers(community_test_env):
+    """sync_and_upsert_catalog conserva ofertas comunitarias cat_* tras ambas ramas de limpieza."""
+    client, session_maker, _engine = community_test_env
+
+    for pid, cat, pname in (
+        ("cat_otras", "Otras", "Termo Acero 1L"),
+        ("cat_electrodomesticos", "Electrodomésticos", "Freidora de Aire 5L"),
+    ):
+        res = await client.post(
+            "/api/v1/community-offers",
+            json={
+                "productId": pid,
+                "productName": pname,
+                "physicalStoreName": "Tottus Lima Norte",
+                "department": "Lima",
+                "province": "Lima",
+                "district": "Independencia",
+                "priceFound": 199.0,
+                "category": cat,
+            },
+        )
+        assert res.status_code == 201
+
+    async with session_maker() as session:
+        # Primera sincronización (siembra inicial) y segunda sincronización (catálogo ya sembrado)
+        await sync_and_upsert_catalog(session=session)
+        await sync_and_upsert_catalog(session=session)
+
+        res_rows = await session.execute(
+            select(CommunityOfferEntity).order_by(CommunityOfferEntity.product_id)
+        )
+        offers = res_rows.scalars().all()
+        assert [(o.product_id, o.category) for o in offers] == [
+            ("cat_electrodomesticos", "Electrodomésticos"),
+            ("cat_otras", "Otras"),
+        ]

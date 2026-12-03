@@ -1264,7 +1264,10 @@ async def sync_and_upsert_catalog(
                 (CommunityOfferEntity.author_name.ilike("%Usuario Real%"))
                 | (CommunityOfferEntity.comment.ilike("%liquidación de vitrina%"))
                 | (CommunityOfferEntity.price_found == 3699.0)
-                | (CommunityOfferEntity.product_id.notin_(allowed_prod_ids))
+                | (
+                    CommunityOfferEntity.product_id.notin_(allowed_prod_ids)
+                    & ~CommunityOfferEntity.product_id.ilike("cat_%")
+                )
             )
         )
         await orchestrator._sync_all_products_history_and_min_price(
@@ -1434,10 +1437,13 @@ async def sync_and_upsert_catalog(
     )
     await session.execute(
         delete(CommunityOfferEntity).where(
-            (CommunityOfferEntity.author_name.ilike("%Usuario Real%")) |
-            (CommunityOfferEntity.comment.ilike("%liquidación de vitrina%")) |
-            (CommunityOfferEntity.price_found == 3699.0) |
-            (CommunityOfferEntity.product_id.notin_(allowed_prod_ids))
+            (CommunityOfferEntity.author_name.ilike("%Usuario Real%"))
+            | (CommunityOfferEntity.comment.ilike("%liquidación de vitrina%"))
+            | (CommunityOfferEntity.price_found == 3699.0)
+            | (
+                CommunityOfferEntity.product_id.notin_(allowed_prod_ids)
+                & ~CommunityOfferEntity.product_id.ilike("cat_%")
+            )
         )
     )
 

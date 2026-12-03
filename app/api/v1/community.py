@@ -7,7 +7,7 @@ Endpoints de publicaciones y ofertas de la Comunidad:
 - GET y POST /api/v1/community-offers (Retrocompatibilidad total con ofertas físicas)
 - PUT /api/v1/community-offers/{offer_id} (Editar oferta física)
 """
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,10 +15,12 @@ from app.core.database import get_read_db, get_write_db
 from app.core.security import check_read_rate_limit, check_write_rate_limit, sanitize_input_text
 from app.models.schemas import (
     CommunityOfferCreateSchema,
+    CommunityOfferUpdateSchema,
     CommunityPhysicalOfferSchema,
     CommunityPostCreateSchema,
     CommunityPostSchema,
     CommunityPostUpdateSchema,
+    sanitize_free_category,
 )
 from app.services.catalog_service import catalog_service
 
@@ -156,13 +158,22 @@ async def list_community_offers(
     province: Optional[str] = Query(None, max_length=80),
     district: Optional[str] = Query(None, max_length=80),
     product_id: Optional[str] = Query(None, max_length=80),
+    productId: Optional[str] = Query(None, max_length=80),
+    category: Optional[str] = Query(None, max_length=80),
     session: AsyncSession = Depends(get_read_db),
 ):
     """Retorna la lista de ofertas físicas reales reportadas por usuarios en tiendas y malls del Perú."""
     clean_dept = sanitize_input_text(department, max_length=80)
     clean_prov = sanitize_input_text(province, max_length=80)
     clean_dist = sanitize_input_text(district, max_length=80)
-    clean_prod = sanitize_input_text(product_id, max_length=80)
+    clean_prod = sanitize_input_text(product_id or productId, max_length=80)
+    try:
+        clean_category = sanitize_free_category(category, max_length=80)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        )
 
     return await catalog_service.get_community_offers(
         session=session,
@@ -170,6 +181,7 @@ async def list_community_offers(
         province=clean_prov,
         district=clean_dist,
         product_id=clean_prod,
+        category=clean_category,
     )
 
 
@@ -209,7 +221,7 @@ async def create_community_offer(
 )
 async def update_community_offer_endpoint(
     offer_id: str,
-    offer_in: Dict[str, Any],
+    offer_in: CommunityOfferUpdateSchema,
     session: AsyncSession = Depends(get_write_db),
 ):
     """Actualiza los datos de una oferta física reportada previamente."""

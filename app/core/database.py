@@ -373,6 +373,79 @@ def _ensure_new_columns(sync_conn) -> None:
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_favorites_product_id ON user_favorites (product_id)"))
         sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_user_favorites_user_product ON user_favorites (user_id, product_id)"))
 
+    if "community_offers" in existing_tables:
+        comm_cols = {c["name"] for c in inspector.get_columns("community_offers")}
+        if dialect_name == "sqlite":
+            if "category" not in comm_cols:
+                sync_conn.execute(text("ALTER TABLE community_offers ADD COLUMN category VARCHAR(80)"))
+            comm_fks = inspector.get_foreign_keys("community_offers")
+            has_products_fk = any(
+                fk.get("referred_table") == "products"
+                and "product_id" in (fk.get("constrained_columns") or [])
+                for fk in comm_fks
+            )
+            if has_products_fk:
+                sync_conn.execute(text("DROP TABLE IF EXISTS community_offers__migrated"))
+                sync_conn.execute(
+                    text(
+                        """
+                        CREATE TABLE community_offers__migrated (
+                            id VARCHAR(80) NOT NULL PRIMARY KEY,
+                            product_id VARCHAR(80) NOT NULL,
+                            category VARCHAR(80),
+                            product_name VARCHAR(255) NOT NULL,
+                            physical_store_name VARCHAR(120) NOT NULL,
+                            department VARCHAR(100) NOT NULL,
+                            province VARCHAR(100) NOT NULL,
+                            district VARCHAR(100) NOT NULL,
+                            price_found FLOAT NOT NULL,
+                            photo_uri VARCHAR(500),
+                            comment TEXT,
+                            timestamp_millis BIGINT NOT NULL,
+                            formatted_date VARCHAR(100) NOT NULL,
+                            author_name VARCHAR(100),
+                            created_at DATETIME
+                        )
+                        """
+                    )
+                )
+                sync_conn.execute(
+                    text(
+                        """
+                        INSERT INTO community_offers__migrated (
+                            id, product_id, category, product_name, physical_store_name,
+                            department, province, district, price_found, photo_uri,
+                            comment, timestamp_millis, formatted_date, author_name, created_at
+                        )
+                        SELECT
+                            id, product_id, category, product_name, physical_store_name,
+                            department, province, district, price_found, photo_uri,
+                            comment, timestamp_millis, formatted_date, author_name, created_at
+                        FROM community_offers
+                        """
+                    )
+                )
+                sync_conn.execute(text("DROP TABLE community_offers"))
+                sync_conn.execute(text("ALTER TABLE community_offers__migrated RENAME TO community_offers"))
+        else:
+            sync_conn.execute(text("ALTER TABLE community_offers ADD COLUMN IF NOT EXISTS category VARCHAR(80)"))
+            for fk in inspector.get_foreign_keys("community_offers"):
+                fk_name = fk.get("name")
+                if (
+                    fk_name
+                    and fk.get("referred_table") == "products"
+                    and "product_id" in (fk.get("constrained_columns") or [])
+                ):
+                    quoted_fk = '"' + str(fk_name).replace('"', '""') + '"'
+                    sync_conn.execute(text(f"ALTER TABLE community_offers DROP CONSTRAINT IF EXISTS {quoted_fk}"))
+
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_community_offers_id ON community_offers (id)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_community_offers_product_id ON community_offers (product_id)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_community_offers_category ON community_offers (category)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_community_offers_department ON community_offers (department)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_community_offers_province ON community_offers (province)"))
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_community_offers_district ON community_offers (district)"))
+
 
 async def _configure_postgres_readonly_role() -> None:
     """

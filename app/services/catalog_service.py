@@ -13,10 +13,10 @@ import time
 import unicodedata
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 from fastapi import HTTPException, status
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import delete, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
@@ -52,6 +52,7 @@ from app.models.schemas import (
     CancellationSuggestionCreateSchema,
     CancellationSuggestionSchema,
     CommunityOfferCreateSchema,
+    CommunityOfferUpdateSchema,
     CommunityPhysicalOfferSchema,
     CommunityPostCreateSchema,
     CommunityPostSchema,
@@ -66,6 +67,7 @@ from app.models.schemas import (
     StoreOffer,
     StorePriceSchema,
     StoreSchema,
+    sanitize_free_category,
 )
 
 logger = get_logger("services.catalog")
@@ -1104,6 +1106,32 @@ class CatalogService:
         except Exception:
             await session.rollback()
 
+    @staticmethod
+    def _is_category_product_id(product_id: Optional[str]) -> bool:
+        """Retorna True si el product_id sigue la convención genérica 'cat_<categoria>'."""
+        cleaned = (product_id or "").strip()
+        return cleaned.lower().startswith("cat_") and bool(cleaned[4:].strip())
+
+    @staticmethod
+    def _serialize_community_offer(o: CommunityOfferEntity) -> CommunityPhysicalOfferSchema:
+        """Serializa una entidad de oferta comunitaria incluyendo su categoría libre."""
+        return CommunityPhysicalOfferSchema(
+            id=o.id,
+            product_id=o.product_id,
+            product_name=o.product_name,
+            category=o.category,
+            physical_store_name=o.physical_store_name,
+            department=o.department,
+            province=o.province,
+            district=o.district,
+            price_found=o.price_found,
+            photo_uri=o.photo_uri or "",
+            comment=o.comment or "",
+            timestamp_millis=o.timestamp_millis,
+            formatted_date=o.formatted_date,
+            author_name=o.author_name or "Usuario FinPrice",
+        )
+
     async def get_community_offers(
         self,
         session: AsyncSession,
@@ -1111,6 +1139,7 @@ class CatalogService:
         province: Optional[str] = None,
         district: Optional[str] = None,
         product_id: Optional[str] = None,
+        category: Optional[str] = None,
     ) -> List[CommunityPhysicalOfferSchema]:
         """Lee ofertas comunitarias reales guardadas en la base de datos (filtrando registros fantasma)."""
         stmt = select(CommunityOfferEntity)
@@ -1122,27 +1151,15 @@ class CatalogService:
             stmt = stmt.where(CommunityOfferEntity.district.ilike(f"%{district.strip()}%"))
         if product_id:
             stmt = stmt.where(CommunityOfferEntity.product_id == product_id.strip())
+        if category:
+            stmt = stmt.where(func.lower(CommunityOfferEntity.category) == category.strip().lower())
 
         stmt = stmt.order_by(CommunityOfferEntity.timestamp_millis.desc())
         res = await session.execute(stmt)
         items = res.scalars().all()
 
         return [
-            CommunityPhysicalOfferSchema(
-                id=o.id,
-                product_id=o.product_id,
-                product_name=o.product_name,
-                physical_store_name=o.physical_store_name,
-                department=o.department,
-                province=o.province,
-                district=o.district,
-                price_found=o.price_found,
-                photo_uri=o.photo_uri or "",
-                comment=o.comment or "",
-                timestamp_millis=o.timestamp_millis,
-                formatted_date=o.formatted_date,
-                author_name=o.author_name or "Usuario FinPrice",
-            )
+            self._serialize_community_offer(o)
             for o in items
             if not self._is_ghost_community_record(
                 author_name=o.author_name,
@@ -1154,7 +1171,7 @@ class CatalogService:
     async def create_community_offer(
         self, session: AsyncSession, offer_in: CommunityOfferCreateSchema
     ) -> CommunityPhysicalOfferSchema:
-        """Registra una oferta física real en la base de datos validando ubigeo."""
+        """Registra una oferta física real en la base de datos validando ubigeo y categorías abiertas."""
         if self._is_ghost_community_record(
             author_name=offer_in.author_name,
             text_content=offer_in.comment,
@@ -1172,32 +1189,64 @@ class CatalogService:
                 detail=f"Departamento inválido: '{offer_in.department}'. Debe ser un departamento oficial de Perú.",
             )
 
-        prod_q = await session.execute(
-            select(ProductEntity).where(ProductEntity.id == offer_in.product_id)
-        )
-        prod = prod_q.scalar_one_or_none()
-        if not prod:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Producto con ID '{offer_in.product_id}' no encontrado.",
+        clean_product_id = offer_in.product_id.strip()
+        is_cat_pid = self._is_category_product_id(clean_product_id)
+        prod: Optional[ProductEntity] = None
+        if not is_cat_pid:
+            prod_q = await session.execute(
+                select(ProductEntity).where(ProductEntity.id == clean_product_id)
             )
+            prod = prod_q.scalar_one_or_none()
+            if not prod:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Producto con ID '{clean_product_id}' no encontrado.",
+                )
+
+        resolved_product_id = prod.id if prod is not None else clean_product_id
+        if offer_in.category is not None:
+            resolved_category = sanitize_free_category(offer_in.category, max_length=80)
+        elif prod is not None:
+            resolved_category = sanitize_free_category(prod.category, max_length=80)
+        else:
+            resolved_category = None
+
+        raw_product_name = (offer_in.product_name or "").strip()
+        sanitized_input_name = (
+            sanitize_input_text(raw_product_name, max_length=255) if raw_product_name else ""
+        )
+        if sanitized_input_name:
+            resolved_product_name = sanitized_input_name
+        elif prod is not None:
+            resolved_product_name = sanitize_input_text(prod.title, max_length=255) or prod.title
+        elif resolved_category:
+            resolved_product_name = f"Oferta en {resolved_category}"[:255]
+        else:
+            fallback_slug = clean_product_id[4:].replace("_", " ").replace("-", " ").strip().title()
+            resolved_product_name = (fallback_slug or "Oferta comunitaria")[:255]
+
+        photo_uri = (offer_in.photo_uri or "").strip()[:500]
+        comment = sanitize_input_text(offer_in.comment or "", max_length=500) or ""
+        raw_author = (offer_in.author_name or "").strip() or "Usuario FinPrice"
+        author_name = sanitize_input_text(raw_author, max_length=80) or "Usuario FinPrice"
 
         now_utc = datetime.now(timezone.utc)
         now_naive = now_utc.replace(tzinfo=None)
         new_entity = CommunityOfferEntity(
             id=f"comm_off_{uuid.uuid4().hex[:8]}",
-            product_id=prod.id,
-            product_name=sanitize_input_text(offer_in.product_name or prod.title, max_length=150),
+            product_id=resolved_product_id,
+            category=resolved_category,
+            product_name=resolved_product_name,
             physical_store_name=sanitize_input_text(offer_in.physical_store_name, max_length=120),
             department=matched,
             province=sanitize_input_text(offer_in.province, max_length=100),
             district=sanitize_input_text(offer_in.district, max_length=100),
             price_found=round(offer_in.price_found, 2),
-            photo_uri=offer_in.photo_uri or "",
-            comment=sanitize_input_text(offer_in.comment or "", max_length=500),
+            photo_uri=photo_uri,
+            comment=comment,
             timestamp_millis=int(now_utc.timestamp() * 1000),
             formatted_date=now_utc.strftime("%d %b %Y, %H:%M"),
-            author_name=sanitize_input_text(offer_in.author_name or "Usuario FinPrice", max_length=80),
+            author_name=author_name,
             created_at=now_naive,
         )
 
@@ -1205,26 +1254,33 @@ class CatalogService:
         await session.commit()
         await session.refresh(new_entity)
 
-        return CommunityPhysicalOfferSchema(
-            id=new_entity.id,
-            product_id=new_entity.product_id,
-            product_name=new_entity.product_name,
-            physical_store_name=new_entity.physical_store_name,
-            department=new_entity.department,
-            province=new_entity.province,
-            district=new_entity.district,
-            price_found=new_entity.price_found,
-            photo_uri=new_entity.photo_uri or "",
-            comment=new_entity.comment or "",
-            timestamp_millis=new_entity.timestamp_millis,
-            formatted_date=new_entity.formatted_date,
-            author_name=new_entity.author_name,
-        )
+        return self._serialize_community_offer(new_entity)
 
     async def update_community_offer(
-        self, session: AsyncSession, offer_id: str, offer_update: dict
+        self,
+        session: AsyncSession,
+        offer_id: str,
+        offer_update: Union[CommunityOfferUpdateSchema, Dict[str, Any]],
     ) -> CommunityPhysicalOfferSchema:
         """Actualiza una oferta física comunitaria por ID."""
+        if isinstance(offer_update, CommunityOfferUpdateSchema):
+            parsed = offer_update
+        else:
+            try:
+                parsed = CommunityOfferUpdateSchema.model_validate(offer_update)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=[
+                        {
+                            "loc": list(err.get("loc", ())),
+                            "msg": str(err.get("msg", "")),
+                            "type": str(err.get("type", "")),
+                        }
+                        for err in exc.errors()
+                    ],
+                )
+
         res = await session.execute(
             select(CommunityOfferEntity).where(CommunityOfferEntity.id == offer_id)
         )
@@ -1235,44 +1291,94 @@ class CatalogService:
                 detail=f"Oferta comunitaria '{offer_id}' no encontrada.",
             )
 
-        if "price_found" in offer_update and offer_update["price_found"] is not None:
-            offer.price_found = round(float(offer_update["price_found"]), 2)
-        if "physical_store_name" in offer_update and offer_update["physical_store_name"]:
-            offer.physical_store_name = sanitize_input_text(offer_update["physical_store_name"], max_length=120)
-        if "department" in offer_update and offer_update["department"]:
-            norm_dept = offer_update["department"].strip()
+        fields_set = parsed.model_fields_set
+
+        next_author = (
+            sanitize_input_text((parsed.author_name or "").strip() or "Usuario FinPrice", max_length=80)
+            if "author_name" in fields_set and parsed.author_name is not None
+            else offer.author_name
+        )
+        next_comment = (
+            sanitize_input_text(parsed.comment or "", max_length=500)
+            if "comment" in fields_set and parsed.comment is not None
+            else offer.comment
+        )
+        next_price = (
+            round(float(parsed.price_found), 2)
+            if "price_found" in fields_set and parsed.price_found is not None
+            else offer.price_found
+        )
+        if self._is_ghost_community_record(
+            author_name=next_author,
+            text_content=next_comment,
+            price=next_price,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Publicación bloqueada: no se permiten registros fantasma de 'Usuario Real' ni 'liquidación de vitrina'.",
+            )
+
+        if "product_id" in fields_set and parsed.product_id is not None:
+            clean_pid = parsed.product_id.strip()
+            if self._is_category_product_id(clean_pid):
+                offer.product_id = clean_pid
+            else:
+                prod_q = await session.execute(
+                    select(ProductEntity).where(ProductEntity.id == clean_pid)
+                )
+                prod = prod_q.scalar_one_or_none()
+                if not prod:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Producto con ID '{clean_pid}' no encontrado.",
+                    )
+                offer.product_id = prod.id
+
+        if "product_name" in fields_set and parsed.product_name is not None:
+            clean_pname = parsed.product_name.strip()
+            if clean_pname:
+                sanitized_pname = sanitize_input_text(clean_pname, max_length=255)
+                if sanitized_pname:
+                    offer.product_name = sanitized_pname
+
+        if "category" in fields_set:
+            offer.category = parsed.category
+
+        if "price_found" in fields_set and parsed.price_found is not None:
+            offer.price_found = next_price
+
+        if "physical_store_name" in fields_set and parsed.physical_store_name:
+            offer.physical_store_name = sanitize_input_text(parsed.physical_store_name, max_length=120)
+
+        if "department" in fields_set and parsed.department:
+            norm_dept = parsed.department.strip()
             matched = next((d for d in PERU_DEPARTMENTS if d.lower() == norm_dept.lower()), None)
-            if matched:
-                offer.department = matched
-        if "province" in offer_update and offer_update["province"]:
-            offer.province = sanitize_input_text(offer_update["province"], max_length=100)
-        if "district" in offer_update and offer_update["district"]:
-            offer.district = sanitize_input_text(offer_update["district"], max_length=100)
-        if "comment" in offer_update and offer_update["comment"] is not None:
-            offer.comment = sanitize_input_text(offer_update["comment"], max_length=500)
-        if "photo_uri" in offer_update and offer_update["photo_uri"] is not None:
-            offer.photo_uri = offer_update["photo_uri"]
-        if "author_name" in offer_update and offer_update["author_name"]:
-            offer.author_name = sanitize_input_text(offer_update["author_name"], max_length=80)
+            if not matched:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Departamento inválido: '{parsed.department}'. Debe ser un departamento oficial de Perú.",
+                )
+            offer.department = matched
+
+        if "province" in fields_set and parsed.province:
+            offer.province = sanitize_input_text(parsed.province, max_length=100)
+
+        if "district" in fields_set and parsed.district:
+            offer.district = sanitize_input_text(parsed.district, max_length=100)
+
+        if "comment" in fields_set and parsed.comment is not None:
+            offer.comment = next_comment or ""
+
+        if "photo_uri" in fields_set and parsed.photo_uri is not None:
+            offer.photo_uri = parsed.photo_uri.strip()[:500]
+
+        if "author_name" in fields_set and parsed.author_name is not None:
+            offer.author_name = next_author or "Usuario FinPrice"
 
         await session.commit()
         await session.refresh(offer)
 
-        return CommunityPhysicalOfferSchema(
-            id=offer.id,
-            product_id=offer.product_id,
-            product_name=offer.product_name,
-            physical_store_name=offer.physical_store_name,
-            department=offer.department,
-            province=offer.province,
-            district=offer.district,
-            price_found=offer.price_found,
-            photo_uri=offer.photo_uri or "",
-            comment=offer.comment or "",
-            timestamp_millis=offer.timestamp_millis,
-            formatted_date=offer.formatted_date,
-            author_name=offer.author_name,
-        )
+        return self._serialize_community_offer(offer)
 
     async def delete_community_offer(self, session: AsyncSession, offer_id: str) -> bool:
         """Elimina una oferta física comunitaria por ID."""
