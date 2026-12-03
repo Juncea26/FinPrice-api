@@ -148,7 +148,7 @@ class CommunityOfferEntity(Base):
     province = Column(String(100), nullable=False, index=True)
     district = Column(String(100), nullable=False, index=True)
     price_found = Column(Float, nullable=False)
-    photo_uri = Column(String(500), default="")
+    photo_uri = Column(Text, default="")
     comment = Column(Text, default="")
     timestamp_millis = Column(BigInteger, nullable=False)
     formatted_date = Column(String(100), nullable=False)

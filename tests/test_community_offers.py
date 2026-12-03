@@ -498,13 +498,19 @@ async def test_legacy_sqlite_migration_drops_fk_and_adds_category(tmp_path):
 
         def _inspect_schema(sync_conn):
             insp = inspect(sync_conn)
-            cols = {c["name"] for c in insp.get_columns("community_offers")}
+            col_defs = insp.get_columns("community_offers")
+            cols = {c["name"] for c in col_defs}
+            col_types = {c["name"]: str(c["type"]).upper() for c in col_defs}
             fks = insp.get_foreign_keys("community_offers")
-            return cols, fks
+            return cols, col_types, fks
+
+        long_jpeg_data_uri = "data:image/jpeg;base64," + ("/9j/4AAQSkZJRgAB+2=" * 120)
+        assert len(long_jpeg_data_uri) > 2000
 
         async with legacy_engine.begin() as conn:
-            cols, fks = await conn.run_sync(_inspect_schema)
+            cols, col_types, fks = await conn.run_sync(_inspect_schema)
             assert "category" in cols
+            assert "TEXT" in col_types["photo_uri"]
             assert not any(fk.get("referred_table") == "products" for fk in fks)
 
             await conn.execute(
@@ -516,21 +522,25 @@ async def test_legacy_sqlite_migration_drops_fk_and_adds_category(tmp_path):
                         timestamp_millis, formatted_date, author_name
                     ) VALUES (
                         'comm_cat_1', 'cat_electrodomesticos', 'Electrodomésticos', 'Licuadora Oster',
-                        'Plaza Vea', 'Lima', 'Lima', 'Surco', 249.0, '', '', 1700000000002,
+                        'Plaza Vea', 'Lima', 'Lima', 'Surco', 249.0, :photo_uri, '', 1700000000002,
                         '01 Nov 2026, 10:02', 'Tester'
                     )
                     """
-                )
+                ),
+                {"photo_uri": long_jpeg_data_uri},
             )
 
             rows = (
                 await conn.execute(
-                    text("SELECT id, product_id, category FROM community_offers ORDER BY timestamp_millis")
+                    text(
+                        "SELECT id, product_id, category, photo_uri "
+                        "FROM community_offers ORDER BY timestamp_millis"
+                    )
                 )
             ).all()
             assert rows == [
-                ("comm_legacy_1", "prod_legacy_1", None),
-                ("comm_cat_1", "cat_electrodomesticos", "Electrodomésticos"),
+                ("comm_legacy_1", "prod_legacy_1", None, ""),
+                ("comm_cat_1", "cat_electrodomesticos", "Electrodomésticos", long_jpeg_data_uri),
             ]
     finally:
         await legacy_engine.dispose()
@@ -555,7 +565,11 @@ def test_legacy_postgres_migration_drops_fk_and_adds_category():
 
         def get_columns(self, table_name):
             assert table_name == "community_offers"
-            return [{"name": "id"}, {"name": "product_id"}]
+            return [
+                {"name": "id", "type": "VARCHAR(80)"},
+                {"name": "product_id", "type": "VARCHAR(80)"},
+                {"name": "photo_uri", "type": "VARCHAR(500)"},
+            ]
 
         def get_foreign_keys(self, table_name):
             assert table_name == "community_offers"
@@ -572,11 +586,134 @@ def test_legacy_postgres_migration_drops_fk_and_adds_category():
         _ensure_new_columns(_FakeSyncConn())
 
     assert "ALTER TABLE community_offers ADD COLUMN IF NOT EXISTS category VARCHAR(80)" in executed_sql
+    assert "ALTER TABLE community_offers ALTER COLUMN photo_uri TYPE TEXT" in executed_sql
     assert (
         'ALTER TABLE community_offers DROP CONSTRAINT IF EXISTS "community_offers_product_id_fkey"'
         in executed_sql
     )
     assert "CREATE INDEX IF NOT EXISTS ix_community_offers_category ON community_offers (category)" in executed_sql
+
+    # Segunda pasada ya migrada: no debe volver a emitir ALTER COLUMN TYPE TEXT
+    executed_sql_second = []
+
+    class _FakeMigratedSyncConn:
+        dialect = _FakeDialect()
+
+        def execute(self, statement):
+            executed_sql_second.append(str(statement))
+
+    class _FakeMigratedInspector:
+        def get_table_names(self):
+            return ["community_offers"]
+
+        def get_columns(self, table_name):
+            return [
+                {"name": "id", "type": "VARCHAR(80)"},
+                {"name": "product_id", "type": "VARCHAR(80)"},
+                {"name": "category", "type": "VARCHAR(80)"},
+                {"name": "photo_uri", "type": "TEXT"},
+            ]
+
+        def get_foreign_keys(self, table_name):
+            return []
+
+    with patch("sqlalchemy.inspect", return_value=_FakeMigratedInspector()):
+        _ensure_new_columns(_FakeMigratedSyncConn())
+
+    assert "ALTER TABLE community_offers ALTER COLUMN photo_uri TYPE TEXT" not in executed_sql_second
+
+
+@pytest.mark.asyncio
+async def test_community_offer_jpeg_data_uri_roundtrip_and_security(community_test_env):
+    """Soporta Data URI base64 (JPEG/PNG/WEBP) y URLs http(s) sin recortar ni escapar, rechazando esquemas inseguros."""
+    client, _session_maker, _engine = community_test_env
+
+    jpeg_data_uri = "data:image/jpeg;base64," + ("/9j/4AAQSkZJRgABAQAAAQABAAD+ab" * 80) + "=="
+    assert len(jpeg_data_uri) > 2000
+
+    # 1. Crear y leer oferta con JPEG Data URI > 2,000 caracteres intacto
+    res_create = await client.post(
+        "/api/v1/community-offers",
+        json={
+            "productId": "cat_otras",
+            "productName": "Cafetera Express",
+            "physicalStoreName": "Hiraoka Miraflores",
+            "department": "Lima",
+            "province": "Lima",
+            "district": "Miraflores",
+            "priceFound": 349.0,
+            "photoUri": jpeg_data_uri,
+            "category": "Otras",
+        },
+    )
+    assert res_create.status_code == 201, res_create.text
+    created = res_create.json()
+    assert created["photoUri"] == jpeg_data_uri
+
+    res_get = await client.get("/api/v1/community-offers")
+    assert res_get.status_code == 200
+    items = res_get.json()
+    matched = [it for it in items if it["id"] == created["id"]]
+    assert len(matched) == 1
+    assert matched[0]["photoUri"] == jpeg_data_uri
+
+    # 2. Aceptar PNG, WEBP y http:// además de actualizar PUT con Data URI > 1,000 chars
+    updated_jpeg_uri = "data:image/jpeg;base64," + ("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5+/" * 25) + "="
+    assert len(updated_jpeg_uri) > 1000
+    res_put = await client.put(
+        f"/api/v1/community-offers/{created['id']}",
+        json={"photoUri": updated_jpeg_uri},
+    )
+    assert res_put.status_code == 200, res_put.text
+    assert res_put.json()["photoUri"] == updated_jpeg_uri
+
+    for valid_uri in (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=",
+        "http://cdn.example.com/foto.jpg?w=800&q=85",
+        "https://cdn.example.com/foto.jpg?w=800&q=85",
+    ):
+        res_ok = await client.post(
+            "/api/v1/community-offers",
+            json={
+                "productId": "cat_electrodomesticos",
+                "productName": "Hervidor Eléctrico",
+                "physicalStoreName": "Metro Limatambo",
+                "department": "Lima",
+                "province": "Lima",
+                "district": "San Borja",
+                "priceFound": 89.0,
+                "photoUri": valid_uri,
+                "category": "Electrodomésticos",
+            },
+        )
+        assert res_ok.status_code == 201, f"Falló para {valid_uri}: {res_ok.text}"
+        assert res_ok.json()["photoUri"] == valid_uri
+
+    # 3. Rechazar esquemas inseguros y payloads excedidos (> 350 KiB)
+    oversized_uri = "data:image/jpeg;base64," + ("A" * 358_401)
+    for bad_uri in (
+        "javascript:alert(1)",
+        "data:text/html;base64,PHNjcmlwdD4=",
+        "data:image/svg+xml;base64,PHN2Zz4=",
+        "file:///etc/passwd",
+        oversized_uri,
+    ):
+        res_bad = await client.post(
+            "/api/v1/community-offers",
+            json={
+                "productId": "cat_otras",
+                "productName": "Producto Inválido",
+                "physicalStoreName": "Tienda Local",
+                "department": "Lima",
+                "province": "Lima",
+                "district": "Lima",
+                "priceFound": 50.0,
+                "photoUri": bad_uri,
+                "category": "Otras",
+            },
+        )
+        assert res_bad.status_code == 422, f"Debió rechazar {bad_uri[:40]} y devolvió {res_bad.status_code}"
 
 
 @pytest.mark.asyncio

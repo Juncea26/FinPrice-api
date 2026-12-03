@@ -374,7 +374,12 @@ def _ensure_new_columns(sync_conn) -> None:
         sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_user_favorites_user_product ON user_favorites (user_id, product_id)"))
 
     if "community_offers" in existing_tables:
-        comm_cols = {c["name"] for c in inspector.get_columns("community_offers")}
+        comm_col_defs = inspector.get_columns("community_offers")
+        comm_cols = {c["name"] for c in comm_col_defs}
+        comm_col_map = {c["name"]: c for c in comm_col_defs}
+        photo_col = comm_col_map.get("photo_uri")
+        photo_type_str = str(photo_col.get("type", "")).lower() if photo_col else ""
+        needs_photo_text = photo_col is not None and "text" not in photo_type_str
         if dialect_name == "sqlite":
             if "category" not in comm_cols:
                 sync_conn.execute(text("ALTER TABLE community_offers ADD COLUMN category VARCHAR(80)"))
@@ -384,7 +389,7 @@ def _ensure_new_columns(sync_conn) -> None:
                 and "product_id" in (fk.get("constrained_columns") or [])
                 for fk in comm_fks
             )
-            if has_products_fk:
+            if has_products_fk or needs_photo_text:
                 sync_conn.execute(text("DROP TABLE IF EXISTS community_offers__migrated"))
                 sync_conn.execute(
                     text(
@@ -399,7 +404,7 @@ def _ensure_new_columns(sync_conn) -> None:
                             province VARCHAR(100) NOT NULL,
                             district VARCHAR(100) NOT NULL,
                             price_found FLOAT NOT NULL,
-                            photo_uri VARCHAR(500),
+                            photo_uri TEXT,
                             comment TEXT,
                             timestamp_millis BIGINT NOT NULL,
                             formatted_date VARCHAR(100) NOT NULL,
@@ -429,6 +434,8 @@ def _ensure_new_columns(sync_conn) -> None:
                 sync_conn.execute(text("ALTER TABLE community_offers__migrated RENAME TO community_offers"))
         else:
             sync_conn.execute(text("ALTER TABLE community_offers ADD COLUMN IF NOT EXISTS category VARCHAR(80)"))
+            if needs_photo_text:
+                sync_conn.execute(text("ALTER TABLE community_offers ALTER COLUMN photo_uri TYPE TEXT"))
             for fk in inspector.get_foreign_keys("community_offers"):
                 fk_name = fk.get("name")
                 if (

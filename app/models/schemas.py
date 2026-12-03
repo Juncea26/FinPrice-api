@@ -211,6 +211,54 @@ class PriceDropNotificationSchema(CamelModel):
 
 _SCHEMA_CONTROL_CHAR_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
 _HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
+MAX_COMMUNITY_PHOTO_URI_LENGTH: int = 358_400  # 350 KiB
+MAX_COMMUNITY_PHOTO_HTTP_URL_LENGTH: int = 4096
+_PHOTO_DATA_URI_PATTERN = re.compile(
+    r"^(?i:data:image/(?:jpeg|jpg|png|webp);base64,)[A-Za-z0-9+/]+={0,2}$"
+)
+
+
+def sanitize_community_photo_uri(value: Any) -> str:
+    """Valida photo_uri aceptando vacío, URLs http(s):// o Data URI de imagen base64 hasta ~350 KB."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("El campo 'photoUri' debe ser una cadena de texto.")
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > MAX_COMMUNITY_PHOTO_URI_LENGTH:
+        raise ValueError(
+            f"El campo 'photoUri' excede la longitud máxima permitida de {MAX_COMMUNITY_PHOTO_URI_LENGTH} caracteres."
+        )
+    if _SCHEMA_CONTROL_CHAR_PATTERN.search(cleaned):
+        raise ValueError("El campo 'photoUri' contiene caracteres de control no permitidos.")
+
+    lowered = cleaned.lower()
+    if lowered.startswith(("https://", "http://")):
+        if len(cleaned) > MAX_COMMUNITY_PHOTO_HTTP_URL_LENGTH:
+            raise ValueError(
+                f"La URL de 'photoUri' excede la longitud máxima permitida de {MAX_COMMUNITY_PHOTO_HTTP_URL_LENGTH} caracteres."
+            )
+        if any(ch.isspace() for ch in cleaned) or "<" in cleaned or ">" in cleaned:
+            raise ValueError("La URL de 'photoUri' contiene caracteres inválidos.")
+        host_part = (
+            cleaned.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+        )
+        if not host_part:
+            raise ValueError("La URL de 'photoUri' no contiene un host válido.")
+        return cleaned
+
+    if lowered.startswith("data:"):
+        if not _PHOTO_DATA_URI_PATTERN.match(cleaned):
+            raise ValueError(
+                "El Data URI de 'photoUri' debe tener formato data:image/(jpeg|jpg|png|webp);base64,<datos>."
+            )
+        return cleaned
+
+    raise ValueError(
+        "El campo 'photoUri' debe ser una URL http(s):// válida o un Data URI data:image/(jpeg|jpg|png|webp);base64,..."
+    )
 
 
 def sanitize_free_category(value: Any, max_length: int = 80) -> Optional[str]:
@@ -295,6 +343,11 @@ class CommunityOfferCreateSchema(CamelModel):
     def validate_product_id(cls, v: Any) -> str:
         return sanitize_community_product_id(v, max_length=80)
 
+    @field_validator("photo_uri", mode="before")
+    @classmethod
+    def validate_photo_uri(cls, v: Any) -> str:
+        return sanitize_community_photo_uri(v)
+
 
 class CommunityOfferUpdateSchema(CamelModel):
     product_id: Optional[str] = Field(default=None, min_length=1, max_length=80)
@@ -320,6 +373,13 @@ class CommunityOfferUpdateSchema(CamelModel):
         if v is None:
             return None
         return sanitize_community_product_id(v, max_length=80)
+
+    @field_validator("photo_uri", mode="before")
+    @classmethod
+    def validate_photo_uri(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        return sanitize_community_photo_uri(v)
 
 
 # ==============================================================================

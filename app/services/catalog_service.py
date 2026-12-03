@@ -67,6 +67,7 @@ from app.models.schemas import (
     StoreOffer,
     StorePriceSchema,
     StoreSchema,
+    sanitize_community_photo_uri,
     sanitize_free_category,
 )
 
@@ -1225,7 +1226,13 @@ class CatalogService:
             fallback_slug = clean_product_id[4:].replace("_", " ").replace("-", " ").strip().title()
             resolved_product_name = (fallback_slug or "Oferta comunitaria")[:255]
 
-        photo_uri = (offer_in.photo_uri or "").strip()[:500]
+        try:
+            photo_uri = sanitize_community_photo_uri(offer_in.photo_uri)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            )
         comment = sanitize_input_text(offer_in.comment or "", max_length=500) or ""
         raw_author = (offer_in.author_name or "").strip() or "Usuario FinPrice"
         author_name = sanitize_input_text(raw_author, max_length=80) or "Usuario FinPrice"
@@ -1369,8 +1376,8 @@ class CatalogService:
         if "comment" in fields_set and parsed.comment is not None:
             offer.comment = next_comment or ""
 
-        if "photo_uri" in fields_set and parsed.photo_uri is not None:
-            offer.photo_uri = parsed.photo_uri.strip()[:500]
+        if "photo_uri" in fields_set:
+            offer.photo_uri = parsed.photo_uri or ""
 
         if "author_name" in fields_set and parsed.author_name is not None:
             offer.author_name = next_author or "Usuario FinPrice"
