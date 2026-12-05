@@ -44,6 +44,7 @@ from app.models.schemas import (
 )
 from app.services.fcm_service import is_fcm_configured, send_fcm_push
 from app.services.sold_out_alerts_service import (
+    backfill_favorite_snapshots,  # noqa: F401 - re-exportado para conveniencia
     ensure_utc,
     fetch_product_snapshots,
     process_sold_out_favorites,  # noqa: F401 - re-exportado para conveniencia

@@ -1907,6 +1907,14 @@ async def promote_store_listings(
 
     # 6. Paso 4: Auto-poda (prune) de `auto_*` inválidos, sin imagen HTTPS, sin stock o ya fusionados
     #    Preserva 100% intactos los productos semilla (`prod_*`), su historial y registros comunitarios.
+    if not dry_run and in_memory_listings is None:
+        try:
+            from app.services.sold_out_alerts_service import backfill_favorite_snapshots
+
+            await backfill_favorite_snapshots(session, commit=False)
+        except Exception as exc:
+            logger.warning(f"No se pudo completar backfill de favoritos antes de auto-poda: {exc}")
+
     if in_memory_listings is None:
         base_sig_keys: Set[Tuple[str, str, str]] = {
             (

@@ -173,6 +173,16 @@ async def lifespan(app: FastAPI):
                 )
         except Exception as reclass_exc:
             logger.warning(f"No se pudo completar reclasificación automática en startup: {reclass_exc}")
+        try:
+            from app.services.sold_out_alerts_service import (
+                backfill_favorite_snapshots,
+                cleanup_broken_sold_out_alerts,
+            )
+
+            await backfill_favorite_snapshots(session)
+            await cleanup_broken_sold_out_alerts(session)
+        except Exception as backfill_exc:
+            logger.warning(f"No se pudo completar backfill de favoritos en startup: {backfill_exc}")
         catalog_service.invalidate_cache()
         if settings.ENABLE_INTERNAL_SCHEDULER:
             needs_catchup = await orchestrator.needs_scheduled_catchup(session)

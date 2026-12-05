@@ -243,6 +243,12 @@ async def bootstrap_worker_db() -> int:
     async with WriterSessionLocal() as session:
         await catalog_service.purge_ghost_community_data(session)
         synced_count = await sync_and_upsert_catalog(session=session)
+        try:
+            from app.services.sold_out_alerts_service import backfill_favorite_snapshots
+
+            await backfill_favorite_snapshots(session)
+        except Exception as exc:
+            logger.warning(f"No se pudo completar backfill de snapshots en worker: {exc}")
     logger.info(
         f"Base de datos inicializada para worker ({synced_count} productos oficiales listos).",
         extra={"env": settings.ENVIRONMENT},

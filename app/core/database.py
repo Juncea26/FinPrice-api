@@ -606,6 +606,23 @@ async def init_db() -> None:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_ensure_new_columns)
     await _configure_postgres_readonly_role()
+    try:
+        from app.services.sold_out_alerts_service import (
+            backfill_favorite_snapshots,
+            cleanup_broken_sold_out_alerts,
+        )
+
+        async with WriterSessionLocal() as session:
+            backfill_res = await backfill_favorite_snapshots(session)
+            cleaned_broken = await cleanup_broken_sold_out_alerts(session)
+            if backfill_res.get("updated", 0) or cleaned_broken:
+                logger.info(
+                    f"Backfill inicial de favoritos y limpieza de alertas rotas: "
+                    f"snapshots_actualizados={backfill_res.get('updated', 0)}, "
+                    f"alertas_rotas_eliminadas={cleaned_broken}"
+                )
+    except Exception as exc:
+        logger.warning(f"No se pudo completar backfill inicial en init_db: {exc}")
     logger.info("Esquema de base de datos verificado y listo.")
 
 

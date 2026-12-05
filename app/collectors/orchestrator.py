@@ -1766,6 +1766,36 @@ class CollectorOrchestrator:
             "Iniciando actualización programada de precios "
             f"(ventanas 00:59, 06:59, 12:59, 18:59 America/Lima | discover_missing_stores={discover_missing_stores})..."
         )
+        eff_post_factory = session_factory or session_factory_from_session(session)
+        pre_cut_live_catalog_count: Optional[int] = None
+        if not self._is_syncing:
+            try:
+                from app.services.sold_out_alerts_service import (
+                    backfill_favorite_snapshots,
+                    fetch_active_catalog_product_ids,
+                )
+
+                if session is not None:
+                    await backfill_favorite_snapshots(session, commit=True)
+                    pre_cut_live_catalog_count = len(
+                        await fetch_active_catalog_product_ids(session)
+                    )
+                else:
+                    async def _pre_cut_backfill_and_count(short_sess: AsyncSession) -> int:
+                        await backfill_favorite_snapshots(short_sess, commit=True)
+                        return len(await fetch_active_catalog_product_ids(short_sess))
+
+                    pre_cut_live_catalog_count = await run_with_short_session(
+                        _pre_cut_backfill_and_count,
+                        session_factory=eff_post_factory,
+                        max_attempts=2,
+                        operation_name="pre_cut_backfill_favorite_snapshots",
+                    )
+            except Exception as exc:
+                logger.warning(
+                    f"Backfill pre-corte de snapshots de favoritos falló sin bloquear flujo principal: {exc}"
+                )
+
         result = await self.sync_all_catalog_products(
             session=session,
             on_cache_invalidate=on_cache_invalidate,
@@ -1778,6 +1808,7 @@ class CollectorOrchestrator:
             try:
                 from app.collectors.catalog_promoter import promote_store_listings
                 from app.collectors.category_crawler import crawl_categories
+                from app.services.sold_out_alerts_service import backfill_favorite_snapshots
 
                 await asyncio.sleep(0.05)
                 crawl_res = await crawl_categories(
@@ -1786,6 +1817,20 @@ class CollectorOrchestrator:
                     dry_run=False,
                     session=session,
                 )
+                try:
+                    if session is not None:
+                        await backfill_favorite_snapshots(session, commit=True)
+                    else:
+                        await run_with_short_session(
+                            lambda short_sess: backfill_favorite_snapshots(short_sess, commit=True),
+                            session_factory=eff_post_factory,
+                            max_attempts=2,
+                            operation_name="pre_promote_backfill_favorite_snapshots",
+                        )
+                except Exception as backfill_exc:
+                    logger.warning(
+                        f"Backfill previo a catalog_promoter falló sin bloquear flujo principal: {backfill_exc}"
+                    )
                 await asyncio.sleep(0.05)
                 promo_res = await promote_store_listings(
                     session=session,
@@ -1814,12 +1859,14 @@ class CollectorOrchestrator:
                 )
 
         if result.get("status") != "in_progress":
-            eff_post_factory = session_factory or session_factory_from_session(session)
             try:
                 from app.services.sold_out_alerts_service import process_sold_out_favorites
 
                 sold_out_summary = await run_with_short_session(
-                    lambda short_sess: process_sold_out_favorites(short_sess),
+                    lambda short_sess: process_sold_out_favorites(
+                        short_sess,
+                        previous_catalog_count=pre_cut_live_catalog_count,
+                    ),
                     session_factory=eff_post_factory,
                     max_attempts=2,
                     operation_name="process_sold_out_favorites",
