@@ -11,6 +11,7 @@ Tablas:
 - cancellation_suggestions: Sugerencias y motivos de cancelación de suscripción.
 - users, email_otps, subscriptions, payment_transactions, subscription_feedback: Cuentas, OTPs, suscripciones y feedback.
 - user_devices, user_favorites: Dispositivos FCM y favoritos sincronizados por usuario.
+- user_sold_out_alerts: Alertas temporales multi-dispositivo por favoritos agotados.
 """
 from datetime import datetime, timezone
 import uuid
@@ -34,6 +35,10 @@ from app.core.database import Base
 
 def utc_now_naive():
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
 
 
 class ProductEntity(Base):
@@ -323,6 +328,11 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    sold_out_alerts = relationship(
+        "UserSoldOutAlertEntity",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
 
 class Subscription(Base):
@@ -466,6 +476,9 @@ class UserFavorite(Base):
     product_id = Column(String(80), nullable=False, index=True)
     baseline_price = Column(Float, nullable=True)
     last_notified_price = Column(Float, nullable=True)
+    last_product_name = Column(String(300), nullable=True)
+    last_image_url = Column(Text, nullable=True)
+    last_price = Column(Float, nullable=True)
     updated_at = Column(
         DateTime,
         nullable=False,
@@ -478,3 +491,39 @@ class UserFavorite(Base):
     )
 
     user = relationship("User", back_populates="favorites")
+
+
+UserFavoriteEntity = UserFavorite
+
+
+class UserSoldOutAlertEntity(Base):
+    """Alertas temporales multi-dispositivo para favoritos retirados por falta de stock."""
+
+    __tablename__ = "user_sold_out_alerts"
+
+    id = Column(String(64), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(
+        String(128),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    product_id = Column(String(128), nullable=False, index=True)
+    product_name = Column(String(300), nullable=False)
+    image_url = Column(Text, nullable=True)
+    last_price = Column(Float, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    bell_expires_at = Column(DateTime(timezone=True), nullable=False)
+    popup_expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    popup_seen = Column(Boolean, nullable=False, default=False)
+    bell_dismissed = Column(Boolean, nullable=False, default=False)
+
+    __table_args__ = (
+        Index("ix_user_sold_out_alerts_user_product", "user_id", "product_id"),
+        Index("ix_user_sold_out_alerts_user_popup_expires", "user_id", "popup_expires_at"),
+    )
+
+    user = relationship("User", back_populates="sold_out_alerts")
+
+
+UserSoldOutAlert = UserSoldOutAlertEntity

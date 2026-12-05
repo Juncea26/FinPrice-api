@@ -50,6 +50,7 @@ from app.models.entities import (
     User,
     UserDevice,
     UserFavorite,
+    UserSoldOutAlertEntity,
     utc_now_naive,
 )
 from app.models.schemas import (
@@ -888,6 +889,9 @@ async def delete_my_account(
     )
     await session.execute(
         delete(UserFavorite).where(UserFavorite.user_id == user_id)
+    )
+    await session.execute(
+        delete(UserSoldOutAlertEntity).where(UserSoldOutAlertEntity.user_id == user_id)
     )
     await session.execute(
         delete(PaymentTransaction).where(PaymentTransaction.user_id == user_id)

@@ -825,6 +825,39 @@ class FcmTestResponseSchema(BaseModel):
     message: str
 
 
+class SoldOutAlertItemSchema(CamelModel):
+    id: str
+    product_id: str
+    product_name: str
+    image_url: Optional[str] = None
+    last_price: Optional[float] = None
+    created_at: str
+    bell_expires_at: str
+    popup_expires_at: str
+    popup_seen: bool = False
+    bell_dismissed: bool = False
+    show_in_bell: bool = False
+    show_in_popup: bool = False
+
+
+class SoldOutAlertsResponseSchema(CamelModel):
+    alerts: List[SoldOutAlertItemSchema] = Field(default_factory=list)
+
+
+class MarkSoldOutAlertsSeenRequestSchema(CamelModel):
+    alert_ids: Optional[List[str]] = Field(default=None, max_length=200)
+
+
+class MarkSoldOutAlertsSeenResponseSchema(CamelModel):
+    updated: int = 0
+
+
+class SoldOutAlertsDismissResponseSchema(CamelModel):
+    dismissed: int = 0
+    purged: int = 0
+    deleted: bool = False
+
+
 # ==============================================================================
 # PAGOS PLAN PRO - MERCADO PAGO CHECKOUT API (PCI-SAFE, SNAKE_CASE ESTRICTO)
 # ==============================================================================

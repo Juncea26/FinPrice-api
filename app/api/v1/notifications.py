@@ -2,6 +2,7 @@
 Endpoints autenticados (Bearer JWT obligatorio) para:
 - Registro y desvinculación de tokens FCM por dispositivo (`PUT`/`DELETE /api/v1/users/me/fcm-token`)
 - Sincronización de favoritos y precio base en Neon/SQLite (`GET`/`PUT /api/v1/users/me/favorites`)
+- Alertas temporales multi-dispositivo de favoritos agotados (`/api/v1/users/me/sold-out-alerts`)
 - Envío de notificación push de prueba bajo demanda (`POST /api/v1/users/me/fcm-test`)
 """
 from datetime import datetime
@@ -10,7 +11,7 @@ from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,11 +21,11 @@ from app.core.logging import get_logger
 from app.core.rate_limiter import enforce_fcm_test_rate_limit, extract_client_ip
 from app.core.security import CONTROL_CHAR_REGEX
 from app.models.entities import (
-    ProductEntity,
-    StoreOfferEntity,
     User,
     UserDevice,
     UserFavorite,
+    UserSoldOutAlertEntity,
+    utc_now,
     utc_now_naive,
 )
 from app.models.schemas import (
@@ -33,11 +34,22 @@ from app.models.schemas import (
     FcmTokenDeleteResponseSchema,
     FcmTokenRegisterRequestSchema,
     FcmTokenResponseSchema,
+    MarkSoldOutAlertsSeenRequestSchema,
+    MarkSoldOutAlertsSeenResponseSchema,
+    SoldOutAlertsDismissResponseSchema,
+    SoldOutAlertsResponseSchema,
     SyncFavoritesRequestSchema,
     UserFavoriteItemSchema,
     UserFavoritesResponseSchema,
 )
 from app.services.fcm_service import is_fcm_configured, send_fcm_push
+from app.services.sold_out_alerts_service import (
+    ensure_utc,
+    fetch_product_snapshots,
+    process_sold_out_favorites,  # noqa: F401 - re-exportado para conveniencia
+    purge_expired_sold_out_alerts,
+    serialize_sold_out_alert,
+)
 
 logger = get_logger("api.notifications")
 
@@ -76,7 +88,12 @@ def _clean_platform(raw: Optional[str]) -> str:
     return cleaned
 
 
-def _clean_product_ids(raw_ids: Optional[List[str]]) -> List[str]:
+def _clean_id_list(
+    raw_ids: Optional[List[str]],
+    *,
+    item_label: str,
+    max_length: int,
+) -> List[str]:
     if not raw_ids:
         return []
     cleaned: List[str] = []
@@ -85,20 +102,38 @@ def _clean_product_ids(raw_ids: Optional[List[str]]) -> List[str]:
         if not isinstance(item, str):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Cada product_id debe ser una cadena de texto válida.",
+                detail=f"Cada {item_label} debe ser una cadena de texto válida.",
             )
-        pid = item.strip()
-        if not pid:
+        val = item.strip()
+        if not val:
             continue
-        if len(pid) > 80 or CONTROL_CHAR_REGEX.search(pid):
+        if len(val) > max_length or CONTROL_CHAR_REGEX.search(val):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Uno de los product_id tiene formato o longitud inválida.",
+                detail=f"Uno de los {item_label} tiene formato o longitud inválida.",
             )
-        if pid not in seen:
-            seen.add(pid)
-            cleaned.append(pid)
+        if val not in seen:
+            seen.add(val)
+            cleaned.append(val)
     return cleaned
+
+
+def _clean_product_ids(raw_ids: Optional[List[str]]) -> List[str]:
+    return _clean_id_list(raw_ids, item_label="product_id", max_length=80)
+
+
+def _clean_alert_id(raw_id: Optional[str]) -> str:
+    cleaned = (raw_id or "").strip()
+    if not cleaned or len(cleaned) > 64 or CONTROL_CHAR_REGEX.search(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="El identificador de alerta es inválido.",
+        )
+    return cleaned
+
+
+def _clean_alert_ids(raw_ids: Optional[List[str]]) -> List[str]:
+    return _clean_id_list(raw_ids, item_label="alertId", max_length=64)
 
 
 def _serialize_favorites(rows: List[UserFavorite]) -> UserFavoritesResponseSchema:
@@ -120,41 +155,6 @@ def _serialize_favorites(rows: List[UserFavorite]) -> UserFavoritesResponseSchem
         favorites=items,
         count=len(items),
     )
-
-
-async def _fetch_live_best_prices(
-    session: AsyncSession,
-    product_ids: List[str],
-) -> Dict[str, float]:
-    """Obtiene el mejor precio actual en vivo por product_id desde `products` / `store_offers`."""
-    if not product_ids:
-        return {}
-
-    prices: Dict[str, float] = {}
-    prod_res = await session.execute(
-        select(ProductEntity.id, ProductEntity.best_price).where(
-            ProductEntity.id.in_(product_ids)
-        )
-    )
-    for pid, best_p in prod_res.all():
-        if best_p is not None and float(best_p) > 0:
-            prices[str(pid)] = round(float(best_p), 2)
-
-    missing_ids = [pid for pid in product_ids if pid not in prices]
-    if missing_ids:
-        offer_res = await session.execute(
-            select(StoreOfferEntity.product_id, func.min(StoreOfferEntity.price))
-            .where(
-                StoreOfferEntity.product_id.in_(missing_ids),
-                StoreOfferEntity.price > 0,
-            )
-            .group_by(StoreOfferEntity.product_id)
-        )
-        for pid, min_p in offer_res.all():
-            if min_p is not None and float(min_p) > 0:
-                prices[str(pid)] = round(float(min_p), 2)
-
-    return prices
 
 
 @router.put(
@@ -314,19 +314,31 @@ async def sync_my_favorites(
             )
         )
 
-    ids_needing_baseline = [
-        pid
-        for pid in clean_ids
-        if pid not in existing_by_pid or existing_by_pid[pid].baseline_price is None
-    ]
-    live_prices = await _fetch_live_best_prices(session, ids_needing_baseline)
+    snapshots = await fetch_product_snapshots(session, clean_ids)
 
     ordered_rows: List[UserFavorite] = []
     for pid in clean_ids:
+        snap = snapshots.get(pid) or {}
+        snap_name = (snap.get("name") or "").strip()[:300] or None
+        snap_image = snap.get("image_url")
+        snap_price = snap.get("price")
+
         existing_fav = existing_by_pid.get(pid)
         if existing_fav is not None:
-            if existing_fav.baseline_price is None and pid in live_prices:
-                existing_fav.baseline_price = live_prices[pid]
+            touched = False
+            if existing_fav.baseline_price is None and snap_price is not None:
+                existing_fav.baseline_price = snap_price
+                touched = True
+            if snap_name and existing_fav.last_product_name != snap_name:
+                existing_fav.last_product_name = snap_name
+                touched = True
+            if snap_image and existing_fav.last_image_url != snap_image:
+                existing_fav.last_image_url = snap_image
+                touched = True
+            if snap_price is not None and existing_fav.last_price != snap_price:
+                existing_fav.last_price = snap_price
+                touched = True
+            if touched:
                 existing_fav.updated_at = now
             ordered_rows.append(existing_fav)
         else:
@@ -334,8 +346,11 @@ async def sync_my_favorites(
                 id=str(uuid.uuid4()),
                 user_id=current_user.id,
                 product_id=pid,
-                baseline_price=live_prices.get(pid),
+                baseline_price=snap_price,
                 last_notified_price=None,
+                last_product_name=snap_name,
+                last_image_url=snap_image,
+                last_price=snap_price,
                 updated_at=now,
             )
             session.add(new_fav)
@@ -343,6 +358,162 @@ async def sync_my_favorites(
 
     await session.commit()
     return _serialize_favorites(ordered_rows)
+
+
+@router.get(
+    "/sold-out-alerts",
+    response_model=SoldOutAlertsResponseSchema,
+    summary="Listar alertas temporales multi-dispositivo de favoritos agotados del usuario actual",
+)
+async def get_my_sold_out_alerts(
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_write_db),
+):
+    user_id = str(current_user.id)
+    now = utc_now()
+
+    purged = await purge_expired_sold_out_alerts(session, user_id=user_id, now=now)
+    if purged > 0:
+        await session.commit()
+
+    rows = list(
+        (
+            await session.execute(
+                select(UserSoldOutAlertEntity)
+                .where(UserSoldOutAlertEntity.user_id == user_id)
+                .order_by(
+                    UserSoldOutAlertEntity.created_at.desc(),
+                    UserSoldOutAlertEntity.id.asc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return SoldOutAlertsResponseSchema(
+        alerts=[serialize_sold_out_alert(row, now=now) for row in rows]
+    )
+
+
+@router.post(
+    "/sold-out-alerts/mark-popup-seen",
+    response_model=MarkSoldOutAlertsSeenResponseSchema,
+    summary="Marcar alertas de favoritos agotados como vistas en el popup",
+)
+async def mark_sold_out_alerts_popup_seen(
+    payload: Optional[MarkSoldOutAlertsSeenRequestSchema] = Body(default=None),
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_write_db),
+):
+    user_id = str(current_user.id)
+    now = utc_now()
+    clean_ids = _clean_alert_ids(payload.alert_ids if payload is not None else None)
+
+    await purge_expired_sold_out_alerts(session, user_id=user_id, now=now)
+
+    stmt = update(UserSoldOutAlertEntity).where(
+        UserSoldOutAlertEntity.user_id == user_id,
+        UserSoldOutAlertEntity.popup_seen.is_(False),
+    )
+    if clean_ids:
+        stmt = stmt.where(UserSoldOutAlertEntity.id.in_(clean_ids))
+
+    res = await session.execute(stmt.values(popup_seen=True))
+    updated = int(res.rowcount or 0)
+
+    # Purgar de inmediato si la campanita ya fue descartada o ya expiró (>= 24h)
+    await purge_expired_sold_out_alerts(session, user_id=user_id, now=now)
+    await session.commit()
+
+    return MarkSoldOutAlertsSeenResponseSchema(updated=updated)
+
+
+@router.delete(
+    "/sold-out-alerts",
+    response_model=SoldOutAlertsDismissResponseSchema,
+    summary="Descartar todas las alertas de favoritos agotados en la campanita",
+)
+async def dismiss_all_sold_out_alerts(
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_write_db),
+):
+    user_id = str(current_user.id)
+    now = utc_now()
+
+    purged_before = await purge_expired_sold_out_alerts(session, user_id=user_id, now=now)
+
+    res = await session.execute(
+        update(UserSoldOutAlertEntity)
+        .where(
+            UserSoldOutAlertEntity.user_id == user_id,
+            UserSoldOutAlertEntity.bell_dismissed.is_(False),
+        )
+        .values(bell_dismissed=True)
+    )
+    dismissed = int(res.rowcount or 0)
+
+    purged_after = await purge_expired_sold_out_alerts(session, user_id=user_id, now=now)
+    total_purged = purged_before + purged_after
+    await session.commit()
+
+    return SoldOutAlertsDismissResponseSchema(
+        dismissed=dismissed,
+        purged=total_purged,
+        deleted=(dismissed > 0 or total_purged > 0),
+    )
+
+
+@router.delete(
+    "/sold-out-alerts/{alert_id}",
+    response_model=SoldOutAlertsDismissResponseSchema,
+    summary="Descartar una alerta específica de favorito agotado en la campanita",
+)
+async def dismiss_sold_out_alert(
+    alert_id: str,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_write_db),
+):
+    user_id = str(current_user.id)
+    clean_id = _clean_alert_id(alert_id)
+    now = utc_now()
+
+    alert = (
+        await session.execute(
+            select(UserSoldOutAlertEntity).where(
+                UserSoldOutAlertEntity.id == clean_id,
+                UserSoldOutAlertEntity.user_id == user_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    if alert is None:
+        purged = await purge_expired_sold_out_alerts(session, user_id=user_id, now=now)
+        if purged > 0:
+            await session.commit()
+        return SoldOutAlertsDismissResponseSchema(
+            dismissed=0,
+            purged=purged,
+            deleted=False,
+        )
+
+    dismissed = 0 if alert.bell_dismissed else 1
+    alert.bell_dismissed = True
+    popup_exp = ensure_utc(alert.popup_expires_at)
+    should_delete = bool(alert.popup_seen) or (popup_exp is not None and popup_exp <= now)
+    purged_here = 0
+    if should_delete:
+        await session.delete(alert)
+        purged_here = 1
+
+    await session.flush()
+    purged_extra = await purge_expired_sold_out_alerts(session, user_id=user_id, now=now)
+    await session.commit()
+
+    return SoldOutAlertsDismissResponseSchema(
+        dismissed=dismissed,
+        purged=purged_here + purged_extra,
+        deleted=True,
+    )
 
 
 @router.post(

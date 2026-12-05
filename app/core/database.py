@@ -223,6 +223,15 @@ else:
 sync_engine = create_engine(SYNC_DATABASE_URL, **sync_engine_kwargs)
 SyncSessionLocal = sessionmaker(bind=sync_engine, expire_on_commit=False, autoflush=False)
 
+if is_sqlite:
+    def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.close()
+
+    event.listen(writer_engine.sync_engine, "connect", _enable_sqlite_foreign_keys)
+    event.listen(sync_engine, "connect", _enable_sqlite_foreign_keys)
+
 
 def _ensure_new_columns(sync_conn) -> None:
     """Agrega columnas nuevas sin pérdida de datos en Neon PostgreSQL o SQLite."""
@@ -363,15 +372,88 @@ def _ensure_new_columns(sync_conn) -> None:
                 sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN baseline_price FLOAT"))
             if "last_notified_price" not in fav_cols:
                 sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN last_notified_price FLOAT"))
+            if "last_product_name" not in fav_cols:
+                sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN last_product_name VARCHAR(300)"))
+            if "last_image_url" not in fav_cols:
+                sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN last_image_url TEXT"))
+            if "last_price" not in fav_cols:
+                sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN last_price FLOAT"))
             if "updated_at" not in fav_cols:
                 sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN updated_at DATETIME"))
         else:
             sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS baseline_price FLOAT"))
             sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS last_notified_price FLOAT"))
+            sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS last_product_name VARCHAR(300)"))
+            sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS last_image_url TEXT"))
+            sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS last_price FLOAT"))
             sync_conn.execute(text("ALTER TABLE user_favorites ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP"))
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_favorites_user_id ON user_favorites (user_id)"))
         sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_favorites_product_id ON user_favorites (product_id)"))
         sync_conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_user_favorites_user_product ON user_favorites (user_id, product_id)"))
+
+    if "user_sold_out_alerts" not in existing_tables:
+        if dialect_name == "sqlite":
+            sync_conn.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS user_sold_out_alerts (
+                        id VARCHAR(64) NOT NULL PRIMARY KEY,
+                        user_id VARCHAR(128) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        product_id VARCHAR(128) NOT NULL,
+                        product_name VARCHAR(300) NOT NULL,
+                        image_url TEXT,
+                        last_price FLOAT,
+                        created_at DATETIME NOT NULL,
+                        bell_expires_at DATETIME NOT NULL,
+                        popup_expires_at DATETIME NOT NULL,
+                        popup_seen BOOLEAN NOT NULL DEFAULT 0,
+                        bell_dismissed BOOLEAN NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+            )
+        else:
+            sync_conn.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS user_sold_out_alerts (
+                        id VARCHAR(64) NOT NULL PRIMARY KEY,
+                        user_id VARCHAR(128) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        product_id VARCHAR(128) NOT NULL,
+                        product_name VARCHAR(300) NOT NULL,
+                        image_url TEXT,
+                        last_price DOUBLE PRECISION,
+                        created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+                        bell_expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+                        popup_expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+                        popup_seen BOOLEAN NOT NULL DEFAULT FALSE,
+                        bell_dismissed BOOLEAN NOT NULL DEFAULT FALSE
+                    )
+                    """
+                )
+            )
+    else:
+        alert_cols = {c["name"] for c in inspector.get_columns("user_sold_out_alerts")}
+        if dialect_name == "sqlite":
+            if "image_url" not in alert_cols:
+                sync_conn.execute(text("ALTER TABLE user_sold_out_alerts ADD COLUMN image_url TEXT"))
+            if "last_price" not in alert_cols:
+                sync_conn.execute(text("ALTER TABLE user_sold_out_alerts ADD COLUMN last_price FLOAT"))
+            if "popup_seen" not in alert_cols:
+                sync_conn.execute(text("ALTER TABLE user_sold_out_alerts ADD COLUMN popup_seen BOOLEAN NOT NULL DEFAULT 0"))
+            if "bell_dismissed" not in alert_cols:
+                sync_conn.execute(text("ALTER TABLE user_sold_out_alerts ADD COLUMN bell_dismissed BOOLEAN NOT NULL DEFAULT 0"))
+        else:
+            sync_conn.execute(text("ALTER TABLE user_sold_out_alerts ADD COLUMN IF NOT EXISTS image_url TEXT"))
+            sync_conn.execute(text("ALTER TABLE user_sold_out_alerts ADD COLUMN IF NOT EXISTS last_price DOUBLE PRECISION"))
+            sync_conn.execute(text("ALTER TABLE user_sold_out_alerts ADD COLUMN IF NOT EXISTS popup_seen BOOLEAN NOT NULL DEFAULT FALSE"))
+            sync_conn.execute(text("ALTER TABLE user_sold_out_alerts ADD COLUMN IF NOT EXISTS bell_dismissed BOOLEAN NOT NULL DEFAULT FALSE"))
+
+    sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_sold_out_alerts_user_id ON user_sold_out_alerts (user_id)"))
+    sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_sold_out_alerts_product_id ON user_sold_out_alerts (product_id)"))
+    sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_sold_out_alerts_popup_expires_at ON user_sold_out_alerts (popup_expires_at)"))
+    sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_sold_out_alerts_user_product ON user_sold_out_alerts (user_id, product_id)"))
+    sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_sold_out_alerts_user_popup_expires ON user_sold_out_alerts (user_id, popup_expires_at)"))
 
     if "community_offers" in existing_tables:
         comm_col_defs = inspector.get_columns("community_offers")

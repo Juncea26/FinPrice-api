@@ -1814,12 +1814,27 @@ class CollectorOrchestrator:
                 )
 
         if result.get("status") != "in_progress":
+            eff_post_factory = session_factory or session_factory_from_session(session)
+            try:
+                from app.services.sold_out_alerts_service import process_sold_out_favorites
+
+                sold_out_summary = await run_with_short_session(
+                    lambda short_sess: process_sold_out_favorites(short_sess),
+                    session_factory=eff_post_factory,
+                    max_attempts=2,
+                    operation_name="process_sold_out_favorites",
+                )
+                result["sold_out_favorites"] = sold_out_summary
+            except Exception as exc:
+                logger.warning(
+                    f"Procesamiento post-corte de favoritos agotados falló sin bloquear flujo principal: {exc}"
+                )
+
             try:
                 from app.services.fcm_service import evaluate_and_send_favorite_price_drops
 
-                eff_fcm_factory = session_factory or session_factory_from_session(session)
                 fcm_summary = await evaluate_and_send_favorite_price_drops(
-                    session_factory=eff_fcm_factory,
+                    session_factory=eff_post_factory,
                 )
                 result["fcm_notifications"] = fcm_summary
             except Exception as exc:

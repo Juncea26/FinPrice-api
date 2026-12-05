@@ -9,6 +9,10 @@ from app.models.entities import (
     StoreListing,
     StoreListingEntity,
     StoreOfferEntity,
+    UserFavorite,
+    UserFavoriteEntity,
+    UserSoldOutAlert,
+    UserSoldOutAlertEntity,
 )
 
 __all__ = [
@@ -21,4 +25,8 @@ __all__ = [
     "CancellationSuggestionEntity",
     "StoreListing",
     "StoreListingEntity",
+    "UserFavorite",
+    "UserFavoriteEntity",
+    "UserSoldOutAlert",
+    "UserSoldOutAlertEntity",
 ]
