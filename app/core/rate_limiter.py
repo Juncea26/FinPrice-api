@@ -44,6 +44,12 @@ PAYMENT_CHECKOUT_USER_10M_WINDOW = 10 * 60
 PAYMENT_CHECKOUT_IP_15M_LIMIT = 15
 PAYMENT_CHECKOUT_IP_15M_WINDOW = 15 * 60
 
+# Límites del asesor de compras IA (protege cuota de Groq por usuario e IP)
+ASSISTANT_CHAT_USER_1M_LIMIT = 20
+ASSISTANT_CHAT_USER_1M_WINDOW = 60
+ASSISTANT_CHAT_IP_1M_LIMIT = 30
+ASSISTANT_CHAT_IP_1M_WINDOW = 60
+
 
 def _parse_valid_ip(raw: Optional[str]) -> Optional[str]:
     """Valida una IP IPv4/IPv6 (removiendo puerto opcional) y retorna su forma canónica."""
@@ -396,6 +402,25 @@ def enforce_payment_checkout_rate_limit(client_ip: str, user_id: str) -> None:
             f"payment_checkout:ip_15m:{client_ip}",
             PAYMENT_CHECKOUT_IP_15M_LIMIT,
             PAYMENT_CHECKOUT_IP_15M_WINDOW,
+        ),
+    )
+    allowed, retry_after = auth_rate_limiter.check_and_record_many(rules)
+    if not allowed:
+        raise_rate_limit_exceeded(retry_after)
+
+
+def enforce_assistant_chat_rate_limit(client_ip: str, user_id: str) -> None:
+    """Aplica límite para POST /api/v1/assistant/chat (20/usuario/1m y 30/IP/1m)."""
+    rules = (
+        (
+            f"assistant_chat:user_1m:{user_id}",
+            ASSISTANT_CHAT_USER_1M_LIMIT,
+            ASSISTANT_CHAT_USER_1M_WINDOW,
+        ),
+        (
+            f"assistant_chat:ip_1m:{client_ip}",
+            ASSISTANT_CHAT_IP_1M_LIMIT,
+            ASSISTANT_CHAT_IP_1M_WINDOW,
         ),
     )
     allowed, retry_after = auth_rate_limiter.check_and_record_many(rules)

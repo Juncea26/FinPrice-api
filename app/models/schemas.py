@@ -1153,3 +1153,76 @@ class MercadoPagoWebhookResponseSchema(BaseModel):
     already_processed: bool = False
     reason: Optional[str] = None
 
+
+# ==============================================================================
+# ASESOR DE COMPRAS IA (PROXY GROQ)
+# ==============================================================================
+
+
+class AssistantMessageSchema(CamelModel):
+    role: Literal["user", "assistant"] = Field(
+        ...,
+        description="Rol del mensaje ('user' o 'assistant')",
+    )
+    content: str = Field(
+        ...,
+        min_length=1,
+        max_length=4000,
+        description="Contenido recortado del mensaje (1 a 4000 caracteres)",
+    )
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def sanitize_and_trim_content(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.replace("\x00", "").strip()
+        return v
+
+
+class AssistantChatRequestSchema(CamelModel):
+    messages: List[AssistantMessageSchema] = Field(
+        ...,
+        min_length=1,
+        max_length=20,
+        description="Historial de conversación (1 a 20 mensajes; al menos 1 del usuario)",
+    )
+    system_context: Optional[str] = Field(
+        default=None,
+        max_length=8000,
+        description="Contexto compacto opcional enviado por la app (máx. 8000 caracteres)",
+    )
+    temperature: Optional[float] = Field(
+        default=0.4,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Temperatura de muestreo (0.0 a 1.0)",
+    )
+    max_tokens: Optional[int] = Field(
+        default=1024,
+        ge=64,
+        le=2048,
+        description="Límite máximo de tokens de respuesta (64 a 2048)",
+    )
+
+    @field_validator("system_context", mode="before")
+    @classmethod
+    def sanitize_and_trim_system_context(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            cleaned = v.replace("\x00", "").strip()
+            return cleaned if cleaned else None
+        return v
+
+    @model_validator(mode="after")
+    def validate_has_user_message(self) -> "AssistantChatRequestSchema":
+        if not any(msg.role == "user" for msg in self.messages):
+            raise ValueError("Debe incluir al menos un mensaje con rol 'user'.")
+        return self
+
+
+class AssistantChatResponseSchema(CamelModel):
+    reply: str = Field(..., description="Respuesta del asesor de compras de FinPrice")
+    model: str = Field(..., description="Modelo de IA utilizado")
+

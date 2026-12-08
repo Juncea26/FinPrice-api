@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.assistant import router as assistant_router
 from app.api.v1.auth import router as auth_router, subscriptions_router
 from app.api.v1.community import router as community_router
 from app.api.v1.complaints import router as complaints_router
@@ -57,6 +58,7 @@ api_v1_router.include_router(community_router)
 api_v1_router.include_router(complaints_router)
 api_v1_router.include_router(sync_router)
 api_v1_router.include_router(image_proxy_router)
+api_v1_router.include_router(assistant_router)
 
 APP_START_TIME = time.time()
 

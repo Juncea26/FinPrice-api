@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     MERCADOPAGO_WEBHOOK_SECRET: str = ""
     MERCADOPAGO_SANDBOX: bool = False
 
+    # Asesor de compras IA (Groq Chat Completions API)
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
+    GROQ_TIMEOUT_SECONDS: float = 35.0
+
     # Base de datos asíncrona real (lee de variable de entorno o .env, fallback a SQLite local)
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./finprice.db")
     WRITER_DATABASE_URL: str = os.getenv("WRITER_DATABASE_URL", "")
@@ -150,6 +155,31 @@ class Settings(BaseSettings):
             return 10
         parsed = int(v)
         return max(1, parsed)
+
+    @field_validator("GROQ_API_KEY", mode="before")
+    @classmethod
+    def parse_groq_api_key(cls, v: Optional[str]) -> str:
+        if v is None:
+            return ""
+        return str(v).strip()
+
+    @field_validator("GROQ_MODEL", mode="before")
+    @classmethod
+    def parse_groq_model(cls, v: Optional[str]) -> str:
+        if v is None:
+            return "openai/gpt-oss-120b"
+        cleaned = str(v).strip()
+        return cleaned if cleaned else "openai/gpt-oss-120b"
+
+    @field_validator("GROQ_TIMEOUT_SECONDS", mode="before")
+    @classmethod
+    def parse_groq_timeout_seconds(cls, v: Union[float, int, str, None]) -> float:
+        if v is None:
+            return 35.0
+        if isinstance(v, str) and not v.strip():
+            return 35.0
+        parsed = float(v)
+        return max(1.0, parsed)
 
     @field_validator("PERU_PROXY_URL", mode="before")
     @classmethod
