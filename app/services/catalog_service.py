@@ -13,7 +13,7 @@ import time
 import unicodedata
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter, ValidationError
@@ -126,6 +126,142 @@ def _capacity_sort_key(val: str) -> float:
     if unit == "MB":
         return num / 1024.0
     return num
+
+
+_PRIMARY_DEVICE_CATEGORIES = frozenset(
+    {
+        "Laptops",
+        "Tablets",
+        "Smartphones",
+        "TVs",
+        "Monitores",
+        "Consolas",
+        "Impresoras",
+    }
+)
+_ACCESSORY_LEADING_NOUN_PATTERN = re.compile(
+    r"^(?:pack\s+de\s+|kit\s+(?:de\s+)?|combo\s+(?:de\s+)?)?"
+    r"(?:funda|carcasa|case|mica|protector(?:\s+de\s+pantalla)?|vidrio\s+templado|"
+    r"cable|adaptador|cargador|mochila|maletin|bolso|soporte|base\s+refrigerante|"
+    r"estuche|correa|tinta|cartucho|toner)\b",
+    re.IGNORECASE,
+)
+_ACCESSORY_EXPLICIT_PHRASE_PATTERN = re.compile(
+    r"\b(?:"
+    r"para\s+(?:laptop|notebook|tablet|ipad|celular|smartphone|iphone|tv|monitor|impresora|consola|ps5)|"
+    r"vidrio\s+templado|mica\s+protectora|protector\s+de\s+pantalla|"
+    r"base\s+refrigerante|tinta\s+original|cartucho\s+de\s+tinta|"
+    r"cable\s+usb|cable\s+hdmi|cargador\s+(?:rapido|universal|para)|"
+    r"adaptador\s+(?:usb|hdmi|vga|tipo\s*c)"
+    r")\b",
+    re.IGNORECASE,
+)
+_VALID_RAM_SIZES_GB = frozenset({4, 6, 8, 12, 16, 18, 24, 32, 36, 48, 64})
+
+
+def _strip_accents_lower(text: str) -> str:
+    """Normaliza texto eliminando tildes/diacríticos y convirtiendo a minúsculas."""
+    if not text:
+        return ""
+    nfkd = unicodedata.normalize("NFKD", str(text))
+    return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
+
+
+def _is_accessory_title_for_primary_device(title: str) -> bool:
+    """Detecta accesorios o consumibles por título para no mezclarlos con dispositivos principales."""
+    norm = _strip_accents_lower(title).strip()
+    if not norm:
+        return False
+    return bool(
+        _ACCESSORY_LEADING_NOUN_PATTERN.search(norm)
+        or _ACCESSORY_EXPLICIT_PHRASE_PATTERN.search(norm)
+    )
+
+
+def _extract_ram_gb(prod: ProductSchema) -> float:
+    """Extrae la memoria RAM aproximada en GB desde tech_specs o título."""
+    spec_val = (prod.tech_specs.get("Memoria RAM") or "").strip()
+    if spec_val:
+        parsed = _capacity_sort_key(spec_val)
+        if parsed < 999999.0:
+            return parsed
+
+    norm_title = _strip_accents_lower(prod.title)
+    explicit_ram = re.search(
+        r"\b(\d{1,3})\s*gb\s*(?:de\s*)?(?:ram|ddr[45]x?|lpddr[45]x?|unificada)\b"
+        r"|\bram\s*(?:de\s*)?(\d{1,3})\s*gb\b",
+        norm_title,
+    )
+    if explicit_ram:
+        raw_num = explicit_ram.group(1) or explicit_ram.group(2)
+        if raw_num:
+            return float(raw_num)
+
+    for m in re.finditer(r"(?<!\d)(\d{1,2})\s*gb\b", norm_title):
+        val = int(m.group(1))
+        if val in _VALID_RAM_SIZES_GB:
+            return float(val)
+    return 0.0
+
+
+def _extract_storage_gb(prod: ProductSchema) -> float:
+    """Extrae el almacenamiento aproximado en GB desde tech_specs o título."""
+    spec_val = (prod.tech_specs.get("Almacenamiento") or "").strip()
+    if spec_val:
+        parsed = _capacity_sort_key(spec_val)
+        if parsed < 999999.0:
+            return parsed
+
+    norm_title = _strip_accents_lower(prod.title)
+    tb_match = re.search(r"(\d+(?:\.\d+)?)\s*tb\b", norm_title)
+    if tb_match:
+        return float(tb_match.group(1)) * 1024.0
+
+    gb_vals = [
+        float(m.group(1))
+        for m in re.finditer(r"(?<!\d)(\d{2,4})\s*gb\b", norm_title)
+        if float(m.group(1)) >= 64.0
+    ]
+    return max(gb_vals) if gb_vals else 0.0
+
+
+def _extract_cpu_and_gpu_score(prod: ProductSchema) -> float:
+    """Evalúa capacidad de procesador y GPU para rankear equipos de alto rendimiento."""
+    text = _strip_accents_lower(
+        f"{prod.tech_specs.get('Procesador', '')} {prod.title}"
+    )
+    score = 0.0
+    if re.search(
+        r"\b(?:core\s+ultra\s+9|core\s+i9|i9\b|ryzen\s+9|apple\s+m4|m4\b|m3\s+(?:pro|max))\b",
+        text,
+    ):
+        score += 34.0
+    elif re.search(
+        r"\b(?:core\s+ultra\s+7|core\s+i7|i7\b|ryzen\s+7|apple\s+m3|m3\b|m2\s+(?:pro|max)|m1\s+(?:pro|max))\b",
+        text,
+    ):
+        score += 26.0
+    elif re.search(
+        r"\b(?:core\s+ultra\s+5|core\s+i5|i5\b|ryzen\s+5|apple\s+m2|m2\b|apple\s+m1|m1\b|snapdragon\s+x)\b",
+        text,
+    ):
+        score += 16.0
+    elif re.search(r"\b(?:core\s+i3|i3\b|ryzen\s+3)\b", text):
+        score += 4.0
+    elif re.search(
+        r"\b(?:celeron|pentium|athlon|n4020|n4120|n4500|n100|n200|chromebook)\b",
+        text,
+    ):
+        score -= 28.0
+
+    if re.search(r"\b(?:rtx\s*(?:40[6-9]0|50\d0))\b", text):
+        score += 16.0
+    elif re.search(r"\b(?:rtx\b|radeon\s+rx)\b", text):
+        score += 12.0
+    elif re.search(r"\b(?:gtx\b|mx\d{3})\b", text):
+        score += 5.0
+
+    return score
 
 
 _PRODUCTS_LIST_ADAPTER = TypeAdapter(List[ProductSchema])
@@ -1857,6 +1993,188 @@ class CatalogService:
         count = await sync_and_upsert_catalog(session)
         self.invalidate_cache()
         return count
+
+    async def search_catalog_for_assistant(
+        self,
+        session: Optional[AsyncSession] = None,
+        *,
+        category: Optional[str] = None,
+        max_budget: Optional[float] = None,
+        min_budget: Optional[float] = None,
+        usage_profile: str = "balanced",
+        query_terms: Sequence[str] = (),
+        brand_terms: Sequence[str] = (),
+        limit: int = 15,
+    ) -> Dict[str, Any]:
+        """
+        Consulta el catálogo completo en RAM/BD para el Asesor de Compras IA,
+        filtrando estrictamente por categoría objetivo (sin mezclar accesorios o categorías
+        ajenas), aplicando presupuesto y rankeando hasta `limit` candidatos reales.
+        """
+        all_products = await self._get_base_products(session)
+        total_catalog_products = len(all_products)
+        eff_limit = max(1, min(int(limit), 15))
+
+        if total_catalog_products == 0:
+            return {
+                "total_catalog_products": 0,
+                "category": category,
+                "category_match_count": 0,
+                "in_budget_count": 0,
+                "budget_relaxed": False,
+                "candidates": [],
+            }
+
+        if category:
+            pool = [
+                p
+                for p in all_products
+                if matches_category_filter(p.category, category)
+                and (
+                    category not in _PRIMARY_DEVICE_CATEGORIES
+                    or not _is_accessory_title_for_primary_device(p.title)
+                )
+            ]
+        else:
+            pool = list(all_products)
+
+        category_match_count = len(pool)
+        if category_match_count == 0:
+            return {
+                "total_catalog_products": total_catalog_products,
+                "category": category,
+                "category_match_count": 0,
+                "in_budget_count": 0,
+                "budget_relaxed": False,
+                "candidates": [],
+            }
+
+        in_budget = pool
+        if max_budget is not None:
+            in_budget = [p for p in in_budget if p.best_price <= float(max_budget)]
+        if min_budget is not None:
+            in_budget = [p for p in in_budget if p.best_price >= float(min_budget)]
+
+        in_budget_count = len(in_budget)
+        budget_relaxed = False
+        if (max_budget is not None or min_budget is not None) and in_budget_count == 0:
+            working_pool = pool
+            budget_relaxed = True
+        else:
+            working_pool = in_budget
+
+        min_price = min(p.best_price for p in working_pool)
+        max_price = max(p.best_price for p in working_pool)
+        price_span = max(1.0, max_price - min_price)
+
+        norm_brands = [_strip_accents_lower(b) for b in brand_terms if str(b).strip()]
+        norm_terms = [_strip_accents_lower(t) for t in query_terms if str(t).strip()]
+
+        def _score_product(prod: ProductSchema) -> float:
+            searchable = _strip_accents_lower(
+                f"{prod.title} {prod.brand} {prod.category} {prod.description} "
+                f"{' '.join(prod.features)} {' '.join(str(v) for v in prod.tech_specs.values())}"
+            )
+            prod_brand = _strip_accents_lower(
+                prod.brand or prod.tech_specs.get("Marca", "")
+            )
+
+            score = 0.0
+            if norm_brands:
+                for b in norm_brands:
+                    if b == prod_brand or re.search(rf"\b{re.escape(b)}\b", searchable):
+                        score += 45.0
+                        break
+
+            term_hits = 0
+            for t in norm_terms:
+                if re.search(rf"\b{re.escape(t)}\b", searchable):
+                    term_hits += 1
+            score += min(36.0, term_hits * 12.0)
+
+            score += min(float(prod.discount_percentage or 0), 40.0) * 0.25
+            if prod.is_historical_min:
+                score += 3.0
+            if prod.available_stores_count >= 2:
+                score += 4.0
+
+            cheapness = (max_price - prod.best_price) / price_span if max_price > min_price else 1.0
+            ram_gb = _extract_ram_gb(prod)
+            storage_gb = _extract_storage_gb(prod)
+            cpu_gpu_score = _extract_cpu_and_gpu_score(prod)
+            has_ssd = "ssd" in searchable or "nvme" in searchable
+
+            if usage_profile == "performance":
+                if ram_gb >= 32:
+                    score += 55.0
+                elif ram_gb >= 16:
+                    score += 45.0
+                elif ram_gb >= 12:
+                    score += 30.0
+                elif ram_gb >= 8:
+                    score += 15.0
+                elif 0 < ram_gb < 8:
+                    score -= 35.0
+
+                if storage_gb >= 1000:
+                    score += 22.0
+                elif storage_gb >= 512:
+                    score += 16.0
+                elif storage_gb >= 256:
+                    score += 6.0
+                if has_ssd:
+                    score += 8.0
+
+                score += cpu_gpu_score
+                score += cheapness * 2.0
+            elif usage_profile == "budget":
+                score += cheapness * 60.0
+                if ram_gb >= 8:
+                    score += 4.0
+            else:
+                if ram_gb >= 16:
+                    score += 16.0
+                elif ram_gb >= 8:
+                    score += 10.0
+                if storage_gb >= 512:
+                    score += 8.0
+                elif storage_gb >= 256:
+                    score += 4.0
+                score += max(-10.0, cpu_gpu_score * 0.5)
+                score += cheapness * 15.0
+
+            return score
+
+        scored = [(prod, _score_product(prod)) for prod in working_pool]
+        if budget_relaxed and max_budget is not None:
+            scored.sort(
+                key=lambda item: (
+                    max(0.0, item[0].best_price - float(max_budget)),
+                    -item[1],
+                    item[0].best_price,
+                )
+            )
+        elif budget_relaxed and min_budget is not None:
+            scored.sort(
+                key=lambda item: (
+                    max(0.0, float(min_budget) - item[0].best_price),
+                    -item[1],
+                    -item[0].best_price,
+                )
+            )
+        elif usage_profile == "budget":
+            scored.sort(key=lambda item: (-item[1], item[0].best_price))
+        else:
+            scored.sort(key=lambda item: (-item[1], -item[0].discount_percentage, item[0].best_price))
+
+        return {
+            "total_catalog_products": total_catalog_products,
+            "category": category,
+            "category_match_count": category_match_count,
+            "in_budget_count": in_budget_count,
+            "budget_relaxed": budget_relaxed,
+            "candidates": [item[0] for item in scored[:eff_limit]],
+        }
 
     async def get_legacy_products(
         self, session: Optional[AsyncSession] = None, search: Optional[str] = None
