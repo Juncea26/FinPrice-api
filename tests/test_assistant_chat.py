@@ -269,6 +269,7 @@ async def test_assistant_chat_success_200_and_zero_key_leak(assistant_test_env, 
     assert data == {
         "reply": "Según tu contexto, el mejor precio actual en Falabella es S/ 3,299.",
         "model": "openai/gpt-oss-120b",
+        "recommendedProducts": [],
     }
     assert secret_key not in res.text
     assert f"Bearer {secret_key}" not in res.text
@@ -864,9 +865,33 @@ async def test_assistant_laptop_for_engineering_injects_only_laptops_and_priorit
         )
 
     assert res.status_code == 200, res.text
-    assert res.json()["model"] == "openai/gpt-oss-120b"
-    parsed_reply = json.loads(res.json()["reply"])
-    assert parsed_reply["recommendedProductId"] == "prod_lap_i7"
+    res_data = res.json()
+    assert res_data["model"] == "openai/gpt-oss-120b"
+    assert (
+        res_data["reply"]
+        == "Para ingeniería te recomiendo 2 opciones: Lenovo IdeaPad Slim 5 (S/ 3,299) y ASUS TUF Gaming Ryzen 7 (S/ 5,499)."
+    )
+    assert "recommendedProductId" not in res_data["reply"]
+    assert not res_data["reply"].lstrip().startswith("{")
+
+    rec_products = res_data["recommendedProducts"]
+    assert [p["id"] for p in rec_products] == ["prod_lap_i7", "prod_lap_ryzen7"]
+    assert rec_products[0] == {
+        "id": "prod_lap_i7",
+        "title": "Laptop Lenovo IdeaPad Slim 5 Intel Core i7 16GB 512GB SSD",
+        "category": "Laptops",
+        "imageUrl": "https://media.falabella.com/falabellaPE/20687062_1/public",
+        "bestPrice": 3299.0,
+        "bestStore": "Hiraoka",
+    }
+    assert rec_products[1] == {
+        "id": "prod_lap_ryzen7",
+        "title": "Laptop ASUS TUF Gaming Ryzen 7 32GB 1TB SSD RTX 4060",
+        "category": "Laptops",
+        "imageUrl": "https://media.falabella.com/falabellaPE/20687062_1/public",
+        "bestPrice": 5499.0,
+        "bestStore": "Falabella",
+    }
 
     assert len(captured_payloads) == 1
     system_prompt = captured_payloads[0]["messages"][0]["content"]
@@ -897,9 +922,12 @@ async def test_assistant_laptop_for_engineering_injects_only_laptops_and_priorit
     assert system_prompt.index("prod_lap_i7") < system_prompt.index("prod_lap_celeron")
     assert system_prompt.index("prod_lap_i5") < system_prompt.index("prod_lap_celeron")
 
-    # Reglas obligatorias de 2 opciones (o 1 si no hay más) y preservación de formato JSON Android
+    # Reglas obligatorias de 2 opciones (o 1 si no hay más), sin Markdown y preservación de formato JSON Android
     assert "2 opciones concretas" in FINPRICE_ASSISTANT_SYSTEM_PROMPT
     assert "1 sola opción" in FINPRICE_ASSISTANT_SYSTEM_PROMPT
+    assert "NO uses asteriscos ni sintaxis Markdown" in FINPRICE_ASSISTANT_SYSTEM_PROMPT
+    assert "1️⃣" in FINPRICE_ASSISTANT_SYSTEM_PROMPT
+    assert "2️⃣" in FINPRICE_ASSISTANT_SYSTEM_PROMPT
     assert "2 opciones concretas" in system_prompt
     assert "recommendedProductId" in system_prompt
     assert "message" in system_prompt
@@ -943,6 +971,16 @@ async def test_assistant_tablets_for_university_injects_only_tablets(seeded_assi
         )
 
     assert res.status_code == 200, res.text
+    res_data = res.json()
+    assert [p["id"] for p in res_data["recommendedProducts"]] == [
+        "prod_tab_xiaomi6",
+        "prod_tab_s9fe",
+    ]
+    assert res_data["recommendedProducts"][0]["bestPrice"] == 1399.0
+    assert res_data["recommendedProducts"][0]["bestStore"] == "Hiraoka"
+    assert res_data["recommendedProducts"][1]["bestPrice"] == 1699.0
+    assert res_data["recommendedProducts"][1]["bestStore"] == "Falabella"
+
     assert len(captured_payloads) == 1
     system_prompt = captured_payloads[0]["messages"][0]["content"]
 
@@ -1085,3 +1123,156 @@ def test_assistant_intent_detection_all_categories_and_disambiguation():
     assert eng_intent.category == "Laptops"
     assert eng_intent.max_budget == 4500.0
     assert eng_intent.usage_profile == "performance"
+
+
+@pytest.mark.asyncio
+async def test_assistant_recommended_products_cards_2_1_0_and_markdown_cleanup(
+    seeded_assistant_env,
+):
+    client = seeded_assistant_env
+    jwt_tok, _ = await _register_user(
+        client,
+        full_name="Tarjetas Recomendadas",
+        email="cards@finprice.pe",
+    )
+
+    scenario = {"mode": "two_plain_markdown"}
+
+    async def fake_groq_post(self, url, *args, headers=None, json=None, **kwargs):
+        if str(url) != GROQ_CHAT_COMPLETIONS_URL:
+            return await _ORIG_ASYNC_POST(self, url, *args, headers=headers, json=json, **kwargs)
+        mode = scenario["mode"]
+        if mode == "two_plain_markdown":
+            content = (
+                "### Opciones recomendadas\n\n"
+                "1️⃣ **Laptop Lenovo IdeaPad Slim 5 Intel Core i7 16GB 512GB SSD**\n"
+                "* Precio: S/ 3,299 en Hiraoka\n"
+                "* Ideal calidad-precio para ingeniería.\n\n"
+                "2️⃣ **Laptop ASUS TUF Gaming Ryzen 7 32GB 1TB SSD RTX 4060**\n"
+                "* Precio: S/ 5,499 en Falabella"
+            )
+        elif mode == "two_json_fenced":
+            content = (
+                "```json\n"
+                '{"recommendedProductIds": ["prod_lap_ryzen7", "prod_lap_i5"], '
+                '"message": "1️⃣ **ASUS TUF Gaming Ryzen 7** a S/ 5,499 en Falabella.\\n'
+                '2️⃣ **HP Pavilion 15 Core i5** a S/ 2,199 en Ripley."}\n'
+                "```"
+            )
+        elif mode == "one_tv":
+            content = (
+                "1️⃣ Smart TV LG OLED 55 pulgadas 4K UHD a S/ 3,999 en Falabella. "
+                "Es la única opción OLED disponible en el catálogo."
+            )
+        elif mode == "zero_empty_category":
+            content = (
+                "Actualmente no tenemos impresoras disponibles en el catálogo de FinPrice."
+            )
+        else:
+            content = (
+                "Para elegir una laptop de ingeniería, prioriza al menos 16 GB de RAM, "
+                "SSD de 512 GB y un procesador Core i7 o Ryzen 7."
+            )
+
+        return httpx.Response(
+            200,
+            json={
+                "model": "openai/gpt-oss-120b",
+                "choices": [{"message": {"role": "assistant", "content": content}}],
+            },
+        )
+
+    with patch.object(httpx.AsyncClient, "post", new=fake_groq_post):
+        # (a) 2 laptops en texto plano con Markdown -> limpia Markdown y devuelve 2 tarjetas reales
+        scenario["mode"] = "two_plain_markdown"
+        res_two_plain = await client.post(
+            "/api/v1/assistant/chat",
+            headers={"Authorization": f"Bearer {jwt_tok}"},
+            json={"messages": [{"role": "user", "content": "Laptop para ingeniería"}]},
+        )
+        assert res_two_plain.status_code == 200, res_two_plain.text
+        d_plain = res_two_plain.json()
+        assert "**" not in d_plain["reply"]
+        assert "*" not in d_plain["reply"]
+        assert "#" not in d_plain["reply"]
+        assert "1️⃣" in d_plain["reply"]
+        assert "2️⃣" in d_plain["reply"]
+        assert "• Precio: S/ 3,299 en Hiraoka" in d_plain["reply"]
+        assert [p["id"] for p in d_plain["recommendedProducts"]] == [
+            "prod_lap_i7",
+            "prod_lap_ryzen7",
+        ]
+        assert d_plain["recommendedProducts"][0] == {
+            "id": "prod_lap_i7",
+            "title": "Laptop Lenovo IdeaPad Slim 5 Intel Core i7 16GB 512GB SSD",
+            "category": "Laptops",
+            "imageUrl": "https://media.falabella.com/falabellaPE/20687062_1/public",
+            "bestPrice": 3299.0,
+            "bestStore": "Hiraoka",
+        }
+        assert d_plain["recommendedProducts"][1] == {
+            "id": "prod_lap_ryzen7",
+            "title": "Laptop ASUS TUF Gaming Ryzen 7 32GB 1TB SSD RTX 4060",
+            "category": "Laptops",
+            "imageUrl": "https://media.falabella.com/falabellaPE/20687062_1/public",
+            "bestPrice": 5499.0,
+            "bestStore": "Falabella",
+        }
+
+        # (b) JSON con recommendedProductIds en bloque fenced -> extrae mensaje limpio y 2 tarjetas
+        scenario["mode"] = "two_json_fenced"
+        res_two_json = await client.post(
+            "/api/v1/assistant/chat",
+            headers={"Authorization": f"Bearer {jwt_tok}"},
+            json={"messages": [{"role": "user", "content": "Laptop para programación"}]},
+        )
+        assert res_two_json.status_code == 200, res_two_json.text
+        d_json = res_two_json.json()
+        assert "recommendedProductIds" not in d_json["reply"]
+        assert not d_json["reply"].lstrip().startswith("{")
+        assert "**" not in d_json["reply"]
+        assert "*" not in d_json["reply"]
+        assert [p["id"] for p in d_json["recommendedProducts"]] == [
+            "prod_lap_ryzen7",
+            "prod_lap_i5",
+        ]
+        assert d_json["recommendedProducts"][1]["bestPrice"] == 2199.0
+        assert d_json["recommendedProducts"][1]["bestStore"] == "Ripley"
+
+        # (c) Solo 1 producto real disponible (TVs) -> devuelve exactamente 1 tarjeta
+        scenario["mode"] = "one_tv"
+        res_one = await client.post(
+            "/api/v1/assistant/chat",
+            headers={"Authorization": f"Bearer {jwt_tok}"},
+            json={"messages": [{"role": "user", "content": "Busco un Smart TV OLED"}]},
+        )
+        assert res_one.status_code == 200, res_one.text
+        d_one = res_one.json()
+        assert len(d_one["recommendedProducts"]) == 1
+        assert d_one["recommendedProducts"][0] == {
+            "id": "prod_tv_oled",
+            "title": "Smart TV LG OLED 55 pulgadas 4K UHD",
+            "category": "TVs",
+            "imageUrl": "https://media.falabella.com/falabellaPE/20687062_1/public",
+            "bestPrice": 3999.0,
+            "bestStore": "Falabella",
+        }
+
+        # (d) 0 coincidencias (categoría vacía y texto genérico sin productos) -> lista vacía
+        scenario["mode"] = "zero_empty_category"
+        res_zero_empty = await client.post(
+            "/api/v1/assistant/chat",
+            headers={"Authorization": f"Bearer {jwt_tok}"},
+            json={"messages": [{"role": "user", "content": "Impresora EcoTank"}]},
+        )
+        assert res_zero_empty.status_code == 200
+        assert res_zero_empty.json()["recommendedProducts"] == []
+
+        scenario["mode"] = "zero_generic_advice"
+        res_zero_generic = await client.post(
+            "/api/v1/assistant/chat",
+            headers={"Authorization": f"Bearer {jwt_tok}"},
+            json={"messages": [{"role": "user", "content": "Laptop para ingeniería"}]},
+        )
+        assert res_zero_generic.status_code == 200
+        assert res_zero_generic.json()["recommendedProducts"] == []

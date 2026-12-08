@@ -1222,7 +1222,25 @@ class AssistantChatRequestSchema(CamelModel):
         return self
 
 
+class AssistantRecommendedProductSchema(CamelModel):
+    id: str = Field(..., description="ID oficial del producto en FinPrice")
+    title: str = Field(..., description="Nombre oficial del producto")
+    category: str = Field(..., description="Categoría del producto")
+    image_url: Optional[str] = Field(default=None, description="URL de imagen del producto")
+    best_price: float = Field(..., description="Mejor precio real actual en Soles (PEN)")
+    best_store: Optional[str] = Field(default=None, description="Tienda con el mejor precio actual")
+
+    @field_validator("best_price", mode="before")
+    @classmethod
+    def round_best_price(cls, v: float) -> float:
+        return round(float(v), 2)
+
+
 class AssistantChatResponseSchema(CamelModel):
     reply: str = Field(..., description="Respuesta del asesor de compras de FinPrice")
     model: str = Field(..., description="Modelo de IA utilizado")
+    recommended_products: List[AssistantRecommendedProductSchema] = Field(
+        default_factory=list,
+        description="Hasta 2 productos reales recomendados del catálogo de FinPrice",
+    )
 
