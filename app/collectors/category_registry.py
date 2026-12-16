@@ -4,7 +4,7 @@ Registro declarativo y extensible de categorías de tecnología para las 8 tiend
 
 Proporciona:
 1. Catálogo declarativo `CATEGORY_REGISTRY` cubriendo 14 categorías principales de tecnología
-   sin hardcodear productos individuales.
+   sin hardcodear productos individuales. Asimismo captura precios correctos
 2. Constructor de URLs paginadas por estrategia de tienda (`query_page`, `query_p`, `vtex_range`).
 3. Clasificador genérico `infer_tech_category(title, url, default_category)` para categorizar
    productos provenientes de listados amplios o búsquedas transversales.

@@ -3,7 +3,7 @@ Registro oficial de productos, semilla de URLs reales verificadas en retailers d
 y caché persistente de URLs verificadas sincronizada con la base de datos.
 REGLA INQUEBRANTABLE: Cero URLs inventadas o de prueba, y coincidencia 100% exacta
 de familia, modelo, generación y almacenamiento (Zero False-Positive Policy).
-REGLA FINPRICE: CERO PRODUCTOS DE 1 SOLA TIENDA (len(offers) >= 2 OBLIGATORIO).
+REGLA FINPRICE : CERO PRODUCTOS DE 1 SOLA TIENDA (len(offers) >= 2 OBLIGATORIO).
 ESTRICTAMENTE 8 TIENDAS: Tiendas Efe, Falabella, Ripley, La Curacao, Hiraoka, Tottus, Metro, Wong.
 """
 from typing import Any, Dict, List, Optional
